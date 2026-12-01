@@ -37,3 +37,29 @@ VHDL 调用 Verilog 时须提供可见的同名组件声明。
 - 使用方法见 [使用说明](../docs/USAGE.md)。
 - 版本详情见 [更新记录](../CHANGELOG.md)。
 - 两个本地安装包及对应的 SHA-256 文件位于 `output/`。
+
+## 2026-12-01 23:08 +08:00
+
+### 接手状态
+
+GitHub 已收到开发分支。本轮使用提交 `7e79bca` 对应的安装包。
+
+### 执行任务
+
+用发布者 `fpga-go` 上传 Windows x64 预发布包。
+从微软公开目录读取版本和发布通道，再下载市场安装包。
+
+### 任务结果
+
+实测（`closed`）。微软公开目录列出 `0.2.38`，平台为 `win32-x64`。
+预发布标记为 `true`。同期稳定版为 `0.2.36`。
+市场安装包与本地验收包均为 4,280,014 字节，SHA-256 一致。
+
+```text
+2c99d5fbdbcc9cee479f80f6d10e0e4a9296754b1265e12590f69fa4976f4f49
+```
+
+### 文档位置
+
+- [Marketplace 扩展页](https://marketplace.visualstudio.com/items?itemName=fpga-go.fpga-workbench)
+- [打包所用的源码提交](https://github.com/fpga-go/FPGA-Workbench/commit/7e79bca1c6170612aff5af593888eab82c81f34c)
