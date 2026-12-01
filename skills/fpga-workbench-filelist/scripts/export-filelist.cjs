@@ -1786,11 +1786,1788 @@ var require_encoding = __commonJS({
   }
 });
 
+// src/vhdl-indexer.js
+var require_vhdl_indexer = __commonJS({
+  "src/vhdl-indexer.js"(exports2, module2) {
+    "use strict";
+    var GENERATE_WARNING = "Generate blocks are source hierarchy; loop iterations and branch conditions are not elaborated.";
+    var VHDL_KEYWORDS = new Set("abs access after alias all and architecture array assert assume assume_guarantee attribute begin block body buffer bus case component configuration constant context cover default disconnect downto else elsif end entity exit fairness file for force function generate generic group guarded if impure in inertial inout is label library linkage literal loop map mod nand new next nor not null of on open or others out package parameter port postponed procedure process property protected pure range record register reject release rem report restrict restrict_guarantee return rol ror select sequence severity shared signal sla sll sra srl strong subtype then to transport type unaffected units until use variable vmode vprop vunit wait when while with xnor xor".split(" "));
+    var VHDL_CORE_RESERVED = new Set("abs access after alias all and architecture array assert attribute begin block body buffer bus case component configuration constant disconnect downto else elsif end entity exit file for function generate generic group guarded if impure in inertial inout is label library linkage literal loop map mod nand new next nor not null of on open or others out package port postponed procedure process pure range record register reject rem report return rol ror select severity shared signal sla sll sra srl subtype then to transport type unaffected units until use variable wait when while with xnor xor".split(" "));
+    var DECL_START_WORDS = /* @__PURE__ */ new Set([
+      "signal",
+      "constant",
+      "type",
+      "subtype",
+      "alias",
+      "component",
+      "attribute",
+      "use",
+      "library",
+      "function",
+      "procedure",
+      "impure",
+      "pure",
+      "shared",
+      "variable",
+      "file",
+      "disconnect",
+      "group",
+      "for"
+    ]);
+    var CONCURRENT_CONTROL_WORDS = /* @__PURE__ */ new Set([
+      "process",
+      "postponed",
+      "for",
+      "if",
+      "case",
+      "block",
+      "assert",
+      "with",
+      "null"
+    ]);
+    var DIRECTION_MAP = {
+      in: "input",
+      out: "output",
+      buffer: "output",
+      inout: "inout",
+      linkage: "inout"
+    };
+    var MULTI_CHAR_OPS = [
+      "?/=",
+      "?<=",
+      "?>=",
+      "<=",
+      "=>",
+      ":=",
+      "/=",
+      ">=",
+      "<>",
+      "**",
+      "??",
+      "?=",
+      "?<",
+      "?>",
+      "<<",
+      ">>"
+    ];
+    function symbolKey(tokenOrSymbol) {
+      if (!tokenOrSymbol) return "";
+      if (tokenOrSymbol.escaped) return `\\${tokenOrSymbol.value ?? tokenOrSymbol.name}\\`;
+      const raw = tokenOrSymbol.lower ?? (tokenOrSymbol.value ?? tokenOrSymbol.name ?? "").toLowerCase();
+      return raw;
+    }
+    function isIdentToken(token, allow2008Keywords = true) {
+      if (!token || token.kind !== "identifier") return false;
+      if (token.escaped) return true;
+      return allow2008Keywords ? !VHDL_CORE_RESERVED.has(token.lower) : !VHDL_KEYWORDS.has(token.lower);
+    }
+    function location(filePath, token, kind, extra = {}) {
+      return {
+        path: filePath,
+        start: token.start,
+        end: token.end,
+        name: token.value,
+        kind,
+        ...token.escaped ? { escaped: true } : {},
+        ...extra
+      };
+    }
+    function tokenizeVhdl(text) {
+      const tokens = [];
+      let i = 0;
+      while (i < text.length) {
+        const ch = text[i];
+        if (/\s/.test(ch)) {
+          i++;
+          continue;
+        }
+        if (text.startsWith("--", i)) {
+          const end = text.indexOf("\n", i + 2);
+          i = end < 0 ? text.length : end;
+          continue;
+        }
+        if (text.startsWith("/*", i)) {
+          const end = text.indexOf("*/", i + 2);
+          i = end < 0 ? text.length : end + 2;
+          continue;
+        }
+        const start = i;
+        if (ch === '"') {
+          i++;
+          while (i < text.length) {
+            if (text[i] === '"') {
+              if (text[i + 1] === '"') {
+                i += 2;
+                continue;
+              }
+              i++;
+              break;
+            }
+            if (text[i] === "\r" || text[i] === "\n") break;
+            i++;
+          }
+          tokens.push({ value: text.slice(start, i), lower: "", start, end: i, kind: "literal", conditionalContext: "", conditional: false });
+          continue;
+        }
+        if (ch === "\\") {
+          i++;
+          let inner = "";
+          while (i < text.length && text[i] !== "\r" && text[i] !== "\n") {
+            if (text[i] === "\\") {
+              if (text[i + 1] === "\\") {
+                inner += "\\";
+                i += 2;
+                continue;
+              }
+              i++;
+              break;
+            }
+            inner += text[i++];
+          }
+          tokens.push({ value: inner, lower: inner, start, end: i, kind: "identifier", escaped: true, conditionalContext: "", conditional: false });
+          continue;
+        }
+        if (ch === "'") {
+          const prev = tokens.at(-1);
+          const isAttrPrefix = prev && (prev.value === ")" || prev.value === "]" || prev.kind === "identifier" && (prev.escaped || !VHDL_KEYWORDS.has(prev.lower) || prev.lower === "all" || tokens.at(-2)?.value === "'"));
+          if (!isAttrPrefix && i + 2 < text.length && text[i + 2] === "'" && text[i + 1] !== "\r" && text[i + 1] !== "\n") {
+            i += 3;
+            tokens.push({ value: text.slice(start, i), lower: "", start, end: i, kind: "literal", conditionalContext: "", conditional: false });
+            continue;
+          }
+          i++;
+          tokens.push({ value: "'", lower: "'", start, end: i, kind: "punctuation", conditionalContext: "", conditional: false });
+          continue;
+        }
+        if (/[A-Za-z]/.test(ch)) {
+          i++;
+          while (i < text.length && /[A-Za-z0-9_]/.test(text[i])) i++;
+          const word = text.slice(start, i);
+          if (text[i] === '"' && /^(?:[boxd]|[us][box])$/i.test(word)) {
+            i++;
+            while (i < text.length) {
+              if (text[i] === '"') {
+                if (text[i + 1] === '"') {
+                  i += 2;
+                  continue;
+                }
+                i++;
+                break;
+              }
+              if (text[i] === "\r" || text[i] === "\n") break;
+              i++;
+            }
+            tokens.push({ value: text.slice(start, i), lower: "", start, end: i, kind: "literal", conditionalContext: "", conditional: false });
+            continue;
+          }
+          tokens.push({ value: word, lower: word.toLowerCase(), start, end: i, kind: "identifier", conditionalContext: "", conditional: false });
+          continue;
+        }
+        if (/[0-9]/.test(ch)) {
+          i++;
+          while (i < text.length && /[0-9_]/.test(text[i])) i++;
+          const bitBaseMatch = text.slice(i, i + 4).match(/^(?:[us][box]|[boxd])"/i);
+          if (bitBaseMatch) {
+            i += bitBaseMatch[0].length;
+            while (i < text.length) {
+              if (text[i] === '"') {
+                if (text[i + 1] === '"') {
+                  i += 2;
+                  continue;
+                }
+                i++;
+                break;
+              }
+              if (text[i] === "\r" || text[i] === "\n") break;
+              i++;
+            }
+            tokens.push({ value: text.slice(start, i), lower: "", start, end: i, kind: "literal", conditionalContext: "", conditional: false });
+            continue;
+          }
+          if (text[i] === "#") {
+            i++;
+            while (i < text.length && /[0-9A-Za-z_.]/.test(text[i])) i++;
+            if (text[i] === "#") i++;
+          } else if (text[i] === "." && /[0-9]/.test(text[i + 1] || "")) {
+            i++;
+            while (i < text.length && /[0-9_]/.test(text[i])) i++;
+          }
+          if (/[eE]/.test(text[i] || "") && /[0-9+-]/.test(text[i + 1] || "")) {
+            const nextIdx = /[+-]/.test(text[i + 1]) ? i + 2 : i + 1;
+            if (/[0-9]/.test(text[nextIdx] || "")) {
+              i = nextIdx + 1;
+              while (i < text.length && /[0-9_]/.test(text[i])) i++;
+            }
+          }
+          tokens.push({ value: text.slice(start, i), lower: "", start, end: i, kind: "literal", conditionalContext: "", conditional: false });
+          continue;
+        }
+        let matchedOp;
+        for (const op of MULTI_CHAR_OPS) {
+          if (text.startsWith(op, i)) {
+            matchedOp = op;
+            break;
+          }
+        }
+        if (matchedOp) {
+          i += matchedOp.length;
+          tokens.push({ value: matchedOp, lower: matchedOp, start, end: i, kind: "punctuation", conditionalContext: "", conditional: false });
+          continue;
+        }
+        i++;
+        tokens.push({ value: ch, lower: ch, start, end: i, kind: "punctuation", conditionalContext: "", conditional: false });
+      }
+      return { tokens, hasDirectives: false };
+    }
+    function matchingPairs(tokens) {
+      const pairs = /* @__PURE__ */ new Map();
+      const stack = [];
+      const expected = { ")": "(", "]": "[", "}": "{" };
+      for (let i = 0; i < tokens.length; i++) {
+        const value = tokens[i].value;
+        if (["(", "[", "{"].includes(value)) stack.push(i);
+        else if (expected[value] && stack.length && tokens[stack.at(-1)].value === expected[value]) {
+          const start = stack.pop();
+          pairs.set(start, i);
+          pairs.set(i, start);
+        }
+      }
+      return pairs;
+    }
+    function split(tokens, pairs, start, end, separator = ",") {
+      const parts = [];
+      let from = start;
+      for (let i = start; i < end; i++) {
+        if (["(", "[", "{"].includes(tokens[i].value) && pairs.has(i)) {
+          i = pairs.get(i);
+          continue;
+        }
+        if (tokens[i].value === separator) {
+          parts.push([from, i]);
+          from = i + 1;
+        }
+      }
+      parts.push([from, end]);
+      return parts;
+    }
+    function statementEnd(tokens, pairs, start, limit) {
+      for (let i = start; i < limit; i++) {
+        if (["(", "[", "{"].includes(tokens[i].value) && pairs.has(i)) {
+          i = pairs.get(i);
+          continue;
+        }
+        if (tokens[i].value === ";") return i;
+      }
+      return limit;
+    }
+    function newScope(unit, parent, token, kind, name) {
+      const scope = {
+        id: unit.scopes.length,
+        parent,
+        kind,
+        name,
+        lowerName: name ? name.toLowerCase() : void 0,
+        start: token.start,
+        end: unit.bodyEnd,
+        symbols: [],
+        instances: [],
+        children: [],
+        generated: kind === "generate" || !!parent?.generated,
+        _uses: [],
+        _components: [],
+        bindings: []
+      };
+      unit.scopes.push(scope);
+      if (parent) parent.children.push(scope);
+      return scope;
+    }
+    function addSymbol(unit, scope, token, kind, extras = {}) {
+      const targetKey = symbolKey(token);
+      const symbol = location(unit.path, token, kind, {
+        scopeId: scope.id,
+        conditional: false,
+        ...extras
+      });
+      const existing = scope.symbols.filter((s) => symbolKey(s) === targetKey);
+      if (existing.length && !["function", "procedure"].includes(kind)) {
+        const old = existing[0];
+        if (kind === "port" && old.kind !== "port") {
+          old.kind = "port";
+          old.direction = extras.direction;
+        }
+        return old;
+      }
+      scope.symbols.push(symbol);
+      unit.symbols.push(symbol);
+      return symbol;
+    }
+    function assignScopeRange(unit, scope, from, to) {
+      const limit = Math.min(to, unit.file.tokens.length);
+      for (let idx = from; idx < limit; idx++) {
+        if (!unit.tokenScopes.has(idx)) unit.tokenScopes.set(idx, scope);
+      }
+    }
+    function parseUseStatement(tokens, pairs, useIdx, limit) {
+      const semi = statementEnd(tokens, pairs, useIdx + 1, limit);
+      const uses = [];
+      for (const [from, to] of split(tokens, pairs, useIdx + 1, semi, ",")) {
+        const parts = [];
+        let ok = true;
+        for (let k = from; k < to; k += 2) {
+          const tok = tokens[k];
+          if (!tok || tok.kind !== "identifier" && tok.kind !== "literal") {
+            ok = false;
+            break;
+          }
+          parts.push(tok);
+          if (k + 1 < to && tokens[k + 1]?.value !== ".") {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok || parts.length < 2) continue;
+        const itemTok = parts.at(-1);
+        const pkgTok = parts.at(-2);
+        const libTok = parts.length >= 3 ? parts[0] : void 0;
+        uses.push({
+          lib: libTok ? libTok.lower : "work",
+          libToken: libTok,
+          pkg: pkgTok.value,
+          pkgLower: symbolKey(pkgTok),
+          pkgToken: pkgTok,
+          item: itemTok.value,
+          itemLower: itemTok.escaped ? symbolKey(itemTok) : itemTok.lower,
+          itemToken: itemTok,
+          all: !itemTok.escaped && itemTok.lower === "all",
+          start: tokens[useIdx].start,
+          end: tokens[Math.min(semi, tokens.length - 1)]?.end ?? itemTok.end
+        });
+      }
+      return { uses, nextIndex: Math.min(semi + 1, limit) };
+    }
+    function extractTypeMark(tokens, pairs, start, end) {
+      let i = start;
+      if (tokens[i] && DIRECTION_MAP[tokens[i].lower]) i++;
+      if (!isIdentToken(tokens[i])) return;
+      let pkgKey;
+      while (i + 2 < end && tokens[i + 1].value === "." && isIdentToken(tokens[i + 2])) {
+        pkgKey = symbolKey(tokens[i]);
+        i += 2;
+      }
+      return { token: tokens[i], pkgKey };
+    }
+    function parseInterfaceList(unit, scope, openParen, closeParen, defaultKind) {
+      const { tokens, pairs } = unit.file;
+      assignScopeRange(unit, scope, openParen, closeParen + 1);
+      for (const [from, to] of split(tokens, pairs, openParen + 1, closeParen, ";")) {
+        if (from >= to) continue;
+        let cursor = from;
+        const lead = tokens[cursor]?.lower;
+        if (!tokens[cursor]?.escaped) {
+          if (lead === "type") {
+            if (isIdentToken(tokens[cursor + 1])) addSymbol(unit, scope, tokens[cursor + 1], "parameter");
+            continue;
+          }
+          if (["function", "procedure", "impure", "pure", "package"].includes(lead)) {
+            continue;
+          }
+          if (["constant", "signal", "variable", "file"].includes(lead)) cursor++;
+        }
+        let colonIdx = -1;
+        for (let k = cursor; k < to; k++) {
+          if (["(", "[", "{"].includes(tokens[k].value) && pairs.has(k)) {
+            k = pairs.get(k);
+            continue;
+          }
+          if (tokens[k].value === ":") {
+            colonIdx = k;
+            break;
+          }
+        }
+        if (colonIdx < 0) continue;
+        const idTokens = [];
+        for (const [idFrom, idTo] of split(tokens, pairs, cursor, colonIdx, ",")) {
+          if (idFrom < idTo && isIdentToken(tokens[idFrom])) idTokens.push(tokens[idFrom]);
+        }
+        if (!idTokens.length) continue;
+        let extras = {};
+        if (defaultKind === "port") {
+          const modeWord = !tokens[colonIdx + 1]?.escaped ? tokens[colonIdx + 1]?.lower : void 0;
+          extras = { direction: DIRECTION_MAP[modeWord] || "input" };
+        }
+        const typeTok = extractTypeMark(tokens, pairs, colonIdx + 1, to);
+        for (const idTok of idTokens) {
+          const sym = addSymbol(unit, scope, idTok, defaultKind, extras);
+          if (typeTok && unit._symbolTypes) unit._symbolTypes.set(sym.start, typeTok);
+        }
+      }
+    }
+    function parseRecordFields(unit, scope, recordIdx, limit) {
+      const { tokens, pairs } = unit.file;
+      const fields = [];
+      let i = recordIdx + 1;
+      while (i < limit) {
+        if (!tokens[i].escaped && tokens[i].lower === "end" && !tokens[i + 1]?.escaped && tokens[i + 1]?.lower === "record") {
+          const semi2 = statementEnd(tokens, pairs, i + 2, limit);
+          assignScopeRange(unit, scope, recordIdx, Math.min(semi2 + 1, limit));
+          return { fields, nextIndex: Math.min(semi2 + 1, limit) };
+        }
+        const semi = statementEnd(tokens, pairs, i, limit);
+        let colonIdx = -1;
+        for (let k = i; k < semi; k++) {
+          if (["(", "[", "{"].includes(tokens[k].value) && pairs.has(k)) {
+            k = pairs.get(k);
+            continue;
+          }
+          if (tokens[k].value === ":") {
+            colonIdx = k;
+            break;
+          }
+        }
+        if (colonIdx > i) {
+          const typeTok = extractTypeMark(tokens, pairs, colonIdx + 1, semi);
+          for (const [fFrom, fTo] of split(tokens, pairs, i, colonIdx, ",")) {
+            if (fFrom < fTo && isIdentToken(tokens[fFrom])) {
+              const fSym = location(unit.path, tokens[fFrom], "field", { scopeId: scope.id, conditional: false });
+              fields.push(fSym);
+              unit._localRefTargets.set(tokens[fFrom].start, fSym);
+              if (typeTok && unit._symbolTypes) unit._symbolTypes.set(fSym.start, typeTok);
+            }
+          }
+        }
+        assignScopeRange(unit, scope, i, Math.min(semi + 1, limit));
+        i = Math.min(semi + 1, limit);
+      }
+      return { fields, nextIndex: limit };
+    }
+    function parseComponentDecl(unit, scope, compIdx, limit) {
+      const { tokens, pairs } = unit.file;
+      let i = compIdx + 1;
+      const nameTok = isIdentToken(tokens[i]) ? tokens[i++] : void 0;
+      if (tokens[i] && !tokens[i].escaped && tokens[i].lower === "is") i++;
+      const compSym = nameTok ? addSymbol(unit, scope, nameTok, "component") : void 0;
+      const dummyUnit = {
+        path: unit.path,
+        file: unit.file,
+        bodyEnd: unit.bodyEnd,
+        scopes: [],
+        symbols: [],
+        tokenScopes: unit.tokenScopes,
+        _symbolTypes: unit._symbolTypes
+      };
+      const compScope = newScope(dummyUnit, scope, tokens[compIdx], "component", nameTok?.value);
+      while (i < limit) {
+        const tok = tokens[i];
+        if (!tok.escaped && tok.lower === "end" && !tokens[i + 1]?.escaped && tokens[i + 1]?.lower === "component") {
+          if (nameTok && isIdentToken(tokens[i + 2]) && symbolKey(tokens[i + 2]) === symbolKey(nameTok) && compSym) {
+            unit._localRefTargets.set(tokens[i + 2].start, compSym);
+          }
+          const semi = statementEnd(tokens, pairs, i + 2, limit);
+          assignScopeRange(unit, scope, compIdx, Math.min(semi + 1, limit));
+          if (nameTok) {
+            const compDesc = {
+              name: nameTok.value,
+              lowerName: symbolKey(nameTok),
+              symbol: compSym,
+              symbols: compScope.symbols
+            };
+            scope._components.push(compDesc);
+            unit._components.push(compDesc);
+          }
+          return Math.min(semi + 1, limit);
+        }
+        if (!tok.escaped && (tok.lower === "generic" || tok.lower === "port") && tokens[i + 1]?.value === "(" && pairs.has(i + 1)) {
+          const closeParen = pairs.get(i + 1);
+          parseInterfaceList(dummyUnit, compScope, i + 1, closeParen, tok.lower === "generic" ? "parameter" : "port");
+          i = closeParen + 1;
+          if (tokens[i]?.value === ";") i++;
+          continue;
+        }
+        unit.tokenScopes.set(i, scope);
+        i++;
+      }
+      if (nameTok) {
+        const compDesc = { name: nameTok.value, lowerName: symbolKey(nameTok), symbol: compSym, symbols: compScope.symbols };
+        scope._components.push(compDesc);
+        unit._components.push(compDesc);
+      }
+      return limit;
+    }
+    function scanSequentialStatements(unit, scope, start, limit, isEndCondition) {
+      const { tokens, pairs } = unit.file;
+      let i = start;
+      while (i < limit) {
+        if (isEndCondition(i)) return i;
+        const tok = tokens[i];
+        let kwIdx = i;
+        if (isIdentToken(tok) && tokens[i + 1]?.value === ":") {
+          unit.tokenScopes.set(i, scope);
+          unit.tokenScopes.set(i + 1, scope);
+          kwIdx = i + 2;
+        }
+        const kwTok = tokens[kwIdx];
+        if (!kwTok) break;
+        const kw = !kwTok.escaped ? kwTok.lower : "";
+        if (kw === "for" && isIdentToken(tokens[kwIdx + 1]) && !tokens[kwIdx + 2]?.escaped && tokens[kwIdx + 2]?.lower === "in") {
+          let loopKw = kwIdx + 3;
+          while (loopKw < limit) {
+            if (["(", "[", "{"].includes(tokens[loopKw].value) && pairs.has(loopKw)) {
+              loopKw = pairs.get(loopKw) + 1;
+              continue;
+            }
+            if (!tokens[loopKw].escaped && tokens[loopKw].lower === "loop") break;
+            if (tokens[loopKw].value === ";") break;
+            loopKw++;
+          }
+          if (loopKw < limit && !tokens[loopKw].escaped && tokens[loopKw].lower === "loop") {
+            const loopScope = newScope(unit, scope, tokens[i], "block", kwIdx > i ? tok.value : void 0);
+            assignScopeRange(unit, scope, kwIdx + 3, loopKw + 1);
+            addSymbol(unit, loopScope, tokens[kwIdx + 1], "signal");
+            unit.tokenScopes.set(kwIdx, loopScope);
+            unit.tokenScopes.set(kwIdx + 1, loopScope);
+            unit.tokenScopes.set(kwIdx + 2, loopScope);
+            const endIdx = scanSequentialStatements(
+              unit,
+              loopScope,
+              loopKw + 1,
+              limit,
+              (idx) => !tokens[idx].escaped && tokens[idx].lower === "end" && !tokens[idx + 1]?.escaped && tokens[idx + 1]?.lower === "loop"
+            );
+            const semi = statementEnd(tokens, pairs, endIdx, limit);
+            loopScope.end = tokens[Math.min(semi, tokens.length - 1)]?.end ?? unit.bodyEnd;
+            assignScopeRange(unit, loopScope, endIdx, Math.min(semi + 1, limit));
+            i = Math.min(semi + 1, limit);
+            continue;
+          }
+        }
+        if (kw === "while" || kw === "loop") {
+          let loopKw = kwIdx;
+          if (kw === "while") {
+            while (loopKw < limit) {
+              if (["(", "[", "{"].includes(tokens[loopKw].value) && pairs.has(loopKw)) {
+                loopKw = pairs.get(loopKw) + 1;
+                continue;
+              }
+              if (!tokens[loopKw].escaped && tokens[loopKw].lower === "loop") break;
+              if (tokens[loopKw].value === ";") break;
+              loopKw++;
+            }
+          }
+          if (loopKw < limit && !tokens[loopKw].escaped && tokens[loopKw].lower === "loop") {
+            assignScopeRange(unit, scope, i, loopKw + 1);
+            const endIdx = scanSequentialStatements(
+              unit,
+              scope,
+              loopKw + 1,
+              limit,
+              (idx) => !tokens[idx].escaped && tokens[idx].lower === "end" && !tokens[idx + 1]?.escaped && tokens[idx + 1]?.lower === "loop"
+            );
+            const semi = statementEnd(tokens, pairs, endIdx, limit);
+            assignScopeRange(unit, scope, endIdx, Math.min(semi + 1, limit));
+            i = Math.min(semi + 1, limit);
+            continue;
+          }
+        }
+        if (kw === "if") {
+          assignScopeRange(unit, scope, i, kwIdx + 1);
+          const endIdx = scanSequentialStatements(
+            unit,
+            scope,
+            kwIdx + 1,
+            limit,
+            (idx) => !tokens[idx].escaped && tokens[idx].lower === "end" && !tokens[idx + 1]?.escaped && tokens[idx + 1]?.lower === "if"
+          );
+          const semi = statementEnd(tokens, pairs, endIdx, limit);
+          assignScopeRange(unit, scope, endIdx, Math.min(semi + 1, limit));
+          i = Math.min(semi + 1, limit);
+          continue;
+        }
+        if (kw === "case") {
+          assignScopeRange(unit, scope, i, kwIdx + 1);
+          const endIdx = scanSequentialStatements(
+            unit,
+            scope,
+            kwIdx + 1,
+            limit,
+            (idx) => !tokens[idx].escaped && tokens[idx].lower === "end" && !tokens[idx + 1]?.escaped && tokens[idx + 1]?.lower === "case"
+          );
+          const semi = statementEnd(tokens, pairs, endIdx, limit);
+          assignScopeRange(unit, scope, endIdx, Math.min(semi + 1, limit));
+          i = Math.min(semi + 1, limit);
+          continue;
+        }
+        unit.tokenScopes.set(i, scope);
+        if (kwIdx > i) i = kwIdx;
+        else i++;
+      }
+      return limit;
+    }
+    function parseSubprogram(unit, scope, startIdx, limit) {
+      const { tokens, pairs } = unit.file;
+      let i = startIdx;
+      if (!tokens[i].escaped && (tokens[i].lower === "pure" || tokens[i].lower === "impure")) {
+        unit.tokenScopes.set(i, scope);
+        i++;
+      }
+      const kind = tokens[i]?.lower === "procedure" ? "procedure" : "function";
+      unit.tokenScopes.set(i, scope);
+      i++;
+      const designator = tokens[i];
+      let subSym;
+      if (isIdentToken(designator)) {
+        subSym = addSymbol(unit, scope, designator, kind);
+        unit.tokenScopes.set(i, scope);
+        i++;
+      } else if (designator?.kind === "literal") {
+        unit.tokenScopes.set(i, scope);
+        i++;
+      }
+      while (i < limit && !tokens[i].escaped && ["generic", "parameter"].includes(tokens[i].lower)) {
+        unit.tokenScopes.set(i, scope);
+        i++;
+        if (!tokens[i]?.escaped && tokens[i]?.lower === "map") {
+          unit.tokenScopes.set(i, scope);
+          i++;
+        }
+        if (tokens[i]?.value === "(" && pairs.has(i)) {
+          const close = pairs.get(i);
+          assignScopeRange(unit, scope, i, close + 1);
+          i = close + 1;
+        }
+      }
+      const subScope = newScope(unit, scope, tokens[startIdx], kind, isIdentToken(designator) ? designator.value : void 0);
+      if (tokens[i]?.value === "(" && pairs.has(i)) {
+        const closeParen = pairs.get(i);
+        parseInterfaceList(unit, subScope, i, closeParen, "signal");
+        i = closeParen + 1;
+      }
+      let isIdx = -1;
+      while (i < limit) {
+        if (["(", "[", "{"].includes(tokens[i].value) && pairs.has(i)) {
+          assignScopeRange(unit, subScope, i, pairs.get(i) + 1);
+          i = pairs.get(i) + 1;
+          continue;
+        }
+        if (tokens[i].value === ";") {
+          unit.tokenScopes.set(i, scope);
+          subScope.end = tokens[i].end;
+          return i + 1;
+        }
+        if (!tokens[i].escaped && tokens[i].lower === "is") {
+          isIdx = i;
+          break;
+        }
+        unit.tokenScopes.set(i, subScope);
+        i++;
+      }
+      if (isIdx < 0) return limit;
+      unit.tokenScopes.set(isIdx, subScope);
+      if (!tokens[isIdx + 1]?.escaped && tokens[isIdx + 1]?.lower === "new") {
+        const semi = statementEnd(tokens, pairs, isIdx + 2, limit);
+        assignScopeRange(unit, scope, isIdx, Math.min(semi + 1, limit));
+        subScope.end = tokens[Math.min(semi, tokens.length - 1)]?.end ?? unit.bodyEnd;
+        return Math.min(semi + 1, limit);
+      }
+      const afterDecls = parseDeclarativeRegion(
+        unit,
+        subScope,
+        isIdx + 1,
+        limit,
+        (idx) => !tokens[idx].escaped && (tokens[idx].lower === "begin" || tokens[idx].lower === "end")
+      );
+      let stmtStart = afterDecls;
+      if (stmtStart < limit && !tokens[stmtStart].escaped && tokens[stmtStart].lower === "begin") {
+        unit.tokenScopes.set(stmtStart, subScope);
+        stmtStart++;
+      }
+      const endIdx = scanSequentialStatements(unit, subScope, stmtStart, limit, (idx) => {
+        if (tokens[idx].escaped || tokens[idx].lower !== "end") return false;
+        const next = !tokens[idx + 1]?.escaped ? tokens[idx + 1]?.lower : "";
+        if (["if", "case", "loop", "record", "units", "protected", "component", "process", "block", "generate"].includes(next)) return false;
+        return true;
+      });
+      if (endIdx < limit) {
+        let k = endIdx + 1;
+        if (!tokens[k]?.escaped && (tokens[k]?.lower === "function" || tokens[k]?.lower === "procedure")) k++;
+        if (subSym && isIdentToken(tokens[k]) && symbolKey(tokens[k]) === symbolKey(designator)) {
+          unit._localRefTargets.set(tokens[k].start, subSym);
+        }
+        const semi = statementEnd(tokens, pairs, endIdx, limit);
+        subScope.end = tokens[Math.min(semi, tokens.length - 1)]?.end ?? unit.bodyEnd;
+        assignScopeRange(unit, subScope, endIdx, Math.min(semi + 1, limit));
+        return Math.min(semi + 1, limit);
+      }
+      subScope.end = unit.bodyEnd;
+      return limit;
+    }
+    function parseComponentBinding(tokens, pairs, start, end) {
+      let i = start + 1;
+      const labels = [];
+      while (i < end) {
+        labels.push(symbolKey(tokens[i++]));
+        if (tokens[i]?.value !== ",") break;
+        i++;
+      }
+      if (tokens[i]?.value !== ":" || !isIdentToken(tokens[i + 1]) || tokens[i + 2]?.lower !== "use" || !["entity", "configuration"].includes(tokens[i + 3]?.lower)) return;
+      const component = symbolKey(tokens[i + 1]);
+      const form = tokens[i + 3].lower;
+      i += 4;
+      if (!isIdentToken(tokens[i])) return;
+      while (tokens[i + 1]?.value === "." && isIdentToken(tokens[i + 2])) i += 2;
+      const target = tokens[i++];
+      const architecture = tokens[i]?.value === "(" && isIdentToken(tokens[i + 1]) ? symbolKey(tokens[i + 1]) : void 0;
+      if (architecture && pairs.has(i)) i = pairs.get(i) + 1;
+      const maps = {};
+      while (i < end && ["port", "generic"].includes(tokens[i].lower) && tokens[i + 1]?.lower === "map" && tokens[i + 2]?.value === "(" && pairs.has(i + 2)) {
+        const close = pairs.get(i + 2);
+        const names = /* @__PURE__ */ new Map();
+        for (const [from, to] of split(tokens, pairs, i + 3, close)) {
+          if (to === from + 3 && tokens[from + 1].value === "=>" && isIdentToken(tokens[from]) && isIdentToken(tokens[from + 2])) {
+            names.set(symbolKey(tokens[from + 2]), tokens[from]);
+          }
+        }
+        maps[tokens[i].lower] = names;
+        i = close + 1;
+      }
+      return { labels, component, form, target, architecture, maps };
+    }
+    function matchingBinding(bindings, component, label) {
+      const matches = bindings.filter((b) => b.component === component);
+      return matches.find((b) => b.labels.includes(label)) || matches.find((b) => b.labels.includes("all") || b.labels.includes("others"));
+    }
+    function readConfiguration(tokens, pairs, start, end) {
+      const scopes = [], bindings = [];
+      let architecture;
+      for (let i = start + 5; i < end; i++) {
+        if (tokens[i].escaped) continue;
+        if (tokens[i].lower === "end" && tokens[i + 1]?.lower === "for") {
+          scopes.pop();
+          i++;
+        } else if (tokens[i].lower === "for") {
+          const semi = statementEnd(tokens, pairs, i, end);
+          const binding = parseComponentBinding(tokens, pairs, i, semi);
+          if (binding && scopes.length && !scopes.includes(null)) {
+            bindings.push({ ...binding, scopePath: scopes.slice(1) });
+          }
+          const block = !binding && isIdentToken(tokens[i + 1]) && ![":", ",", "("].includes(tokens[i + 2]?.value) ? symbolKey(tokens[i + 1]) : null;
+          if (!scopes.length) architecture = block;
+          scopes.push(block);
+          if (binding) i = semi;
+        }
+      }
+      return { name: symbolKey(tokens[start + 1]), entity: tokens[start + 3], architecture, bindings };
+    }
+    function parseDeclarativeRegion(unit, scope, start, limit, isStop) {
+      const { tokens, pairs } = unit.file;
+      let i = start;
+      while (i < limit) {
+        if (isStop(i)) return i;
+        const tok = tokens[i];
+        const word = !tok.escaped ? tok.lower : "";
+        if (word === "for") {
+          const semi2 = statementEnd(tokens, pairs, i, limit);
+          const binding = parseComponentBinding(tokens, pairs, i, semi2);
+          if (binding) scope.bindings.push(binding);
+          assignScopeRange(unit, scope, i, Math.min(semi2 + 1, limit));
+          i = Math.min(semi2 + 1, limit);
+          continue;
+        }
+        if (word === "use") {
+          const { uses, nextIndex } = parseUseStatement(tokens, pairs, i, limit);
+          scope._uses.push(...uses);
+          unit.file.uses.push(...uses);
+          assignScopeRange(unit, scope, i, nextIndex);
+          i = nextIndex;
+          continue;
+        }
+        if (word === "library") {
+          const semi2 = statementEnd(tokens, pairs, i + 1, limit);
+          assignScopeRange(unit, scope, i, Math.min(semi2 + 1, limit));
+          i = Math.min(semi2 + 1, limit);
+          continue;
+        }
+        if (word === "component") {
+          i = parseComponentDecl(unit, scope, i, limit);
+          continue;
+        }
+        if (word === "function" || word === "procedure" || (word === "pure" || word === "impure") && !tokens[i + 1]?.escaped && tokens[i + 1]?.lower === "function") {
+          i = parseSubprogram(unit, scope, i, limit);
+          continue;
+        }
+        if (word === "signal" || word === "variable" || word === "constant" || word === "shared" && !tokens[i + 1]?.escaped && tokens[i + 1]?.lower === "variable") {
+          const declStart = word === "shared" ? i + 2 : i + 1;
+          const symKind = word === "constant" ? "constant" : "signal";
+          const semi2 = statementEnd(tokens, pairs, declStart, limit);
+          let colonIdx = -1;
+          for (let k = declStart; k < semi2; k++) {
+            if (["(", "[", "{"].includes(tokens[k].value) && pairs.has(k)) {
+              k = pairs.get(k);
+              continue;
+            }
+            if (tokens[k].value === ":") {
+              colonIdx = k;
+              break;
+            }
+          }
+          if (colonIdx > declStart) {
+            const typeTok = extractTypeMark(tokens, pairs, colonIdx + 1, semi2);
+            for (const [idFrom, idTo] of split(tokens, pairs, declStart, colonIdx, ",")) {
+              if (idFrom < idTo && isIdentToken(tokens[idFrom])) {
+                const sym = addSymbol(unit, scope, tokens[idFrom], symKind);
+                if (typeTok && unit._symbolTypes) unit._symbolTypes.set(sym.start, typeTok);
+              }
+            }
+          }
+          assignScopeRange(unit, scope, i, Math.min(semi2 + 1, limit));
+          i = Math.min(semi2 + 1, limit);
+          continue;
+        }
+        if (word === "type") {
+          const nameTok = tokens[i + 1];
+          let typeSym;
+          if (isIdentToken(nameTok)) typeSym = addSymbol(unit, scope, nameTok, "type");
+          if (tokens[i + 2]?.value === ";") {
+            assignScopeRange(unit, scope, i, i + 3);
+            i += 3;
+            continue;
+          }
+          if (!tokens[i + 2]?.escaped && tokens[i + 2]?.lower === "is") {
+            const defTok = tokens[i + 3];
+            if (defTok?.value === "(" && pairs.has(defTok ? i + 3 : -1)) {
+              const closeParen = pairs.get(i + 3);
+              for (const [eFrom, eTo] of split(tokens, pairs, i + 4, closeParen, ",")) {
+                if (eFrom + 1 === eTo && isIdentToken(tokens[eFrom])) {
+                  addSymbol(unit, scope, tokens[eFrom], "constant");
+                }
+              }
+              const semi2 = statementEnd(tokens, pairs, closeParen + 1, limit);
+              assignScopeRange(unit, scope, i, Math.min(semi2 + 1, limit));
+              i = Math.min(semi2 + 1, limit);
+              continue;
+            }
+            if (defTok && !defTok.escaped && defTok.lower === "record") {
+              assignScopeRange(unit, scope, i, i + 4);
+              const { fields, nextIndex } = parseRecordFields(unit, scope, i + 3, limit);
+              if (typeSym && unit._recordFields) unit._recordFields.set(typeSym.start, fields);
+              i = nextIndex;
+              continue;
+            }
+            if (defTok && !defTok.escaped && defTok.lower === "protected") {
+              let k = i + 4;
+              while (k < limit) {
+                if (!tokens[k].escaped && tokens[k].lower === "end" && !tokens[k + 1]?.escaped && tokens[k + 1]?.lower === "protected") {
+                  const semi2 = statementEnd(tokens, pairs, k + 2, limit);
+                  assignScopeRange(unit, scope, i, Math.min(semi2 + 1, limit));
+                  k = Math.min(semi2 + 1, limit);
+                  break;
+                }
+                k++;
+              }
+              i = k;
+              continue;
+            }
+          }
+          let cursor = i + 2;
+          let ofIdx = -1;
+          while (cursor < limit) {
+            if (["(", "[", "{"].includes(tokens[cursor].value) && pairs.has(cursor)) {
+              cursor = pairs.get(cursor) + 1;
+              continue;
+            }
+            if (!tokens[cursor].escaped && tokens[cursor].lower === "of" && ofIdx < 0) ofIdx = cursor;
+            if (!tokens[cursor].escaped && tokens[cursor].lower === "units") {
+              while (cursor < limit && !(!tokens[cursor].escaped && tokens[cursor].lower === "end" && !tokens[cursor + 1]?.escaped && tokens[cursor + 1]?.lower === "units")) cursor++;
+              const semi2 = statementEnd(tokens, pairs, cursor, limit);
+              cursor = Math.min(semi2 + 1, limit);
+              break;
+            }
+            if (tokens[cursor].value === ";") {
+              if (typeSym && ofIdx > 0 && unit._symbolTypes) {
+                const elemTok = extractTypeMark(tokens, pairs, ofIdx + 1, cursor);
+                if (elemTok) unit._symbolTypes.set(typeSym.start, elemTok);
+              }
+              cursor++;
+              break;
+            }
+            cursor++;
+          }
+          assignScopeRange(unit, scope, i, cursor);
+          i = cursor;
+          continue;
+        }
+        if (word === "subtype") {
+          const nameTok = tokens[i + 1];
+          const semi2 = statementEnd(tokens, pairs, i + 1, limit);
+          if (isIdentToken(nameTok)) {
+            const sym = addSymbol(unit, scope, nameTok, "subtype");
+            if (!tokens[i + 2]?.escaped && tokens[i + 2]?.lower === "is") {
+              const baseTok = extractTypeMark(tokens, pairs, i + 3, semi2);
+              if (baseTok && unit._symbolTypes) unit._symbolTypes.set(sym.start, baseTok);
+            }
+          }
+          assignScopeRange(unit, scope, i, Math.min(semi2 + 1, limit));
+          i = Math.min(semi2 + 1, limit);
+          continue;
+        }
+        if (word === "alias") {
+          const nameTok = tokens[i + 1];
+          const semi2 = statementEnd(tokens, pairs, i + 1, limit);
+          if (isIdentToken(nameTok)) addSymbol(unit, scope, nameTok, "alias");
+          assignScopeRange(unit, scope, i, Math.min(semi2 + 1, limit));
+          i = Math.min(semi2 + 1, limit);
+          continue;
+        }
+        if (word === "attribute") {
+          const nameTok = tokens[i + 1];
+          const semi2 = statementEnd(tokens, pairs, i + 1, limit);
+          if (isIdentToken(nameTok) && tokens[i + 2]?.value === ":") {
+            addSymbol(unit, scope, nameTok, "attribute");
+          }
+          assignScopeRange(unit, scope, i, Math.min(semi2 + 1, limit));
+          i = Math.min(semi2 + 1, limit);
+          continue;
+        }
+        if (word === "file") {
+          const semi2 = statementEnd(tokens, pairs, i + 1, limit);
+          let colonIdx = -1;
+          for (let k = i + 1; k < semi2; k++) {
+            if (["(", "[", "{"].includes(tokens[k].value) && pairs.has(k)) {
+              k = pairs.get(k);
+              continue;
+            }
+            if (tokens[k].value === ":") {
+              colonIdx = k;
+              break;
+            }
+          }
+          if (colonIdx > i + 1) {
+            for (const [idFrom, idTo] of split(tokens, pairs, i + 1, colonIdx, ",")) {
+              if (idFrom < idTo && isIdentToken(tokens[idFrom])) addSymbol(unit, scope, tokens[idFrom], "signal");
+            }
+          }
+          assignScopeRange(unit, scope, i, Math.min(semi2 + 1, limit));
+          i = Math.min(semi2 + 1, limit);
+          continue;
+        }
+        const semi = statementEnd(tokens, pairs, i, limit);
+        if (semi > i) {
+          assignScopeRange(unit, scope, i, Math.min(semi + 1, limit));
+          i = Math.min(semi + 1, limit);
+        } else {
+          unit.tokenScopes.set(i, scope);
+          i++;
+        }
+      }
+      return limit;
+    }
+    function isLocalConstantOrParam(scope, token) {
+      const target = symbolKey(token);
+      for (let s = scope; s; s = s.parent) {
+        if (s.symbols.some((sym) => ["parameter", "constant"].includes(sym.kind) && symbolKey(sym) === target)) return true;
+      }
+      return false;
+    }
+    function extractFormalToken(tokens, pairs, scope, from, arrowIdx) {
+      if (from >= arrowIdx) return void 0;
+      const first = tokens[from];
+      if (!isIdentToken(first)) return void 0;
+      if (!first.escaped && first.lower === "others" && from + 1 === arrowIdx) return void 0;
+      if (from + 1 === arrowIdx) return first;
+      let fnIdx = from;
+      while (tokens[fnIdx + 1]?.value === "." && isIdentToken(tokens[fnIdx + 2])) fnIdx += 2;
+      if (tokens[fnIdx + 1]?.value === "(" && pairs.get(fnIdx + 1) === arrowIdx - 1) {
+        const innerStart = fnIdx + 2;
+        const innerEnd = arrowIdx - 1;
+        if (innerStart < innerEnd) {
+          let hasSliceOrOp = false;
+          for (let k = innerStart; k < innerEnd; k++) {
+            if (["(", "[", "{"].includes(tokens[k].value) && pairs.has(k)) {
+              k = pairs.get(k);
+              continue;
+            }
+            const t = tokens[k];
+            if (!t.escaped && (t.lower === "to" || t.lower === "downto") || t.value === "," || t.value === "'" || ["+", "-", "*", "/", "&"].includes(t.value)) {
+              hasSliceOrOp = true;
+              break;
+            }
+          }
+          if (!hasSliceOrOp && isIdentToken(tokens[innerStart])) {
+            const innerTok = tokens[innerStart];
+            const soleOrSliced = innerStart + 1 === innerEnd || tokens[innerStart + 1]?.value === "(" && pairs.get(innerStart + 1) === innerEnd - 1 || tokens[innerStart + 1]?.value === ".";
+            if (soleOrSliced && (fnIdx > from || !isLocalConstantOrParam(scope, innerTok))) {
+              return innerTok;
+            }
+          }
+        }
+      }
+      return first;
+    }
+    function parseAssociationList(unit, scope, openParen, closeParen, kind) {
+      const { tokens, pairs } = unit.file;
+      assignScopeRange(unit, scope, openParen, closeParen + 1);
+      const result = [];
+      for (const [from, to] of split(tokens, pairs, openParen + 1, closeParen, ",")) {
+        if (from >= to) continue;
+        let arrowIdx = -1;
+        for (let k = from; k < to; k++) {
+          if (["(", "[", "{"].includes(tokens[k].value) && pairs.has(k)) {
+            k = pairs.get(k);
+            continue;
+          }
+          if (tokens[k].value === "=>") {
+            arrowIdx = k;
+            break;
+          }
+        }
+        if (arrowIdx < 0) continue;
+        const formalTok = extractFormalToken(tokens, pairs, scope, from, arrowIdx);
+        if (!formalTok) continue;
+        const hasActual = arrowIdx + 1 < to;
+        result.push({
+          ...location(unit.path, formalTok, kind),
+          vhdl: true,
+          ...formalTok !== tokens[from] ? {
+            formalCandidates: [tokens[from], formalTok]
+          } : {},
+          conditional: !!scope.generated,
+          conditionalContext: "",
+          expressionStart: tokens[arrowIdx].end,
+          expressionEnd: hasActual ? tokens[to - 1].end : tokens[arrowIdx].end,
+          implicit: false,
+          ...hasActual ? { connectionStart: tokens[from].start, connectionEnd: tokens[to - 1].end } : {}
+        });
+      }
+      return result;
+    }
+    function hasProcedureInScope(scope, token) {
+      const target = symbolKey(token);
+      for (let s = scope; s; s = s.parent) {
+        if (s.symbols.some((sym) => sym.kind === "procedure" && symbolKey(sym) === target)) return true;
+      }
+      return false;
+    }
+    function tryParseInstantiation(unit, scope, labelIdx, limit) {
+      const { tokens, pairs } = unit.file;
+      const labelTok = tokens[labelIdx];
+      let i = labelIdx + 2;
+      if (i >= limit) return void 0;
+      let form = "implicit";
+      if (!tokens[i].escaped && (tokens[i].lower === "entity" || tokens[i].lower === "component" || tokens[i].lower === "configuration")) {
+        form = tokens[i].lower;
+        i++;
+      }
+      if (!isIdentToken(tokens[i])) return void 0;
+      let targetTok = tokens[i];
+      i++;
+      while (tokens[i]?.value === "." && isIdentToken(tokens[i + 1])) {
+        targetTok = tokens[i + 1];
+        i += 2;
+      }
+      let architecture, architectureStart;
+      if (form === "entity" && tokens[i]?.value === "(" && pairs.has(i)) {
+        architecture = symbolKey(tokens[i + 1]);
+        architectureStart = tokens[i + 1].start;
+        i = pairs.get(i) + 1;
+      }
+      if (form === "implicit") {
+        const nextTok = tokens[i];
+        if (!nextTok) return void 0;
+        const isGenericMap = !nextTok.escaped && nextTok.lower === "generic" && !tokens[i + 1]?.escaped && tokens[i + 1]?.lower === "map";
+        const isPortMap = !nextTok.escaped && nextTok.lower === "port" && !tokens[i + 1]?.escaped && tokens[i + 1]?.lower === "map";
+        if (!isGenericMap && !isPortMap) {
+          if (nextTok.value !== ";" || hasProcedureInScope(scope, targetTok)) return void 0;
+        }
+      }
+      let parameters = [];
+      let ports = [];
+      let parameterized = false;
+      let lastEndTok = targetTok;
+      while (i < limit) {
+        const kw = !tokens[i].escaped ? tokens[i].lower : "";
+        if ((kw === "generic" || kw === "port") && !tokens[i + 1]?.escaped && tokens[i + 1]?.lower === "map" && tokens[i + 2]?.value === "(" && pairs.has(i + 2)) {
+          const closeParen = pairs.get(i + 2);
+          assignScopeRange(unit, scope, labelIdx, i + 2);
+          if (kw === "generic") {
+            parameterized = true;
+            parameters = parseAssociationList(unit, scope, i + 2, closeParen, "parameter");
+          } else {
+            ports = parseAssociationList(unit, scope, i + 2, closeParen, "port");
+          }
+          lastEndTok = tokens[closeParen];
+          i = closeParen + 1;
+          continue;
+        }
+        break;
+      }
+      const semi = tokens[i]?.value === ";" ? i : statementEnd(tokens, pairs, i, limit);
+      const endTok = tokens[Math.min(semi, tokens.length - 1)] || lastEndTok;
+      assignScopeRange(unit, scope, labelIdx, Math.min(semi + 1, limit));
+      const binding = form === "implicit" || form === "component" ? matchingBinding(scope.bindings, symbolKey(targetTok), symbolKey(labelTok)) : void 0;
+      const boundTarget = binding?.target || targetTok;
+      for (const [connections, names] of [[ports, binding?.maps.port], [parameters, binding?.maps.generic]]) {
+        if (!names) continue;
+        for (const conn of connections) {
+          const outer = conn.formalCandidates?.[0];
+          if (outer && names.has(symbolKey(outer))) {
+            Object.assign(conn, location(unit.path, outer, conn.kind));
+            delete conn.formalCandidates;
+          }
+          const mapped = names.get(symbolKey(conn));
+          if (mapped) conn.boundName = mapped.value;
+        }
+      }
+      const hierarchyScopes = [];
+      for (let current = scope; current; current = current.parent) {
+        if (current.name && ["generate", "block"].includes(current.kind)) {
+          hierarchyScopes.unshift({ name: current.name, key: current.lowerName, start: current.start, kind: current.kind });
+        }
+      }
+      const inst = {
+        hierarchyScopes,
+        ...location(unit.path, labelTok, "instance"),
+        vhdl: true,
+        form,
+        type: boundTarget.value,
+        typeLower: symbolKey(boundTarget),
+        typeEscaped: !!boundTarget.escaped,
+        componentKey: symbolKey(targetTok),
+        componentName: targetTok.value,
+        configurationName: (binding?.form || form) === "configuration" ? boundTarget.value : void 0,
+        configuration: (binding?.form || form) === "configuration" ? symbolKey(boundTarget) : void 0,
+        architecture: binding?.architecture || architecture,
+        architectureStart,
+        parentArchitecture: unit.archKey,
+        typeStart: targetTok.start,
+        typeEnd: targetTok.end,
+        conditionalContext: "",
+        parameterized,
+        scopeId: scope.id,
+        conditional: !!scope.generated,
+        ports,
+        parameters,
+        bodyStart: labelTok.start,
+        bodyEnd: endTok.end
+      };
+      unit.instances.push(inst);
+      scope.instances.push(inst);
+      return Math.min(semi + 1, limit);
+    }
+    function parseGenerateBody(unit, genScope, bodyStart, limit, isBranchOrEnd) {
+      const { tokens } = unit.file;
+      let i = bodyStart;
+      const first = tokens[i];
+      if (first && !first.escaped && (first.lower === "begin" || DECL_START_WORDS.has(first.lower))) {
+        i = parseDeclarativeRegion(
+          unit,
+          genScope,
+          i,
+          limit,
+          (idx) => !tokens[idx].escaped && tokens[idx].lower === "begin" || isBranchOrEnd(idx)
+        );
+        if (i < limit && !tokens[i].escaped && tokens[i].lower === "begin") {
+          unit.tokenScopes.set(i, genScope);
+          i++;
+        }
+      }
+      return parseConcurrentStatements(unit, genScope, i, limit, isBranchOrEnd);
+    }
+    function parseConcurrentStatements(unit, scope, start, limit, isStop) {
+      const { tokens, pairs } = unit.file;
+      let i = start;
+      while (i < limit) {
+        if (isStop(i)) return i;
+        const tok = tokens[i];
+        const hasLabel = isIdentToken(tok) && tokens[i + 1]?.value === ":";
+        const labelTok = hasLabel ? tok : void 0;
+        let kwIdx = hasLabel ? i + 2 : i;
+        if (kwIdx >= limit) {
+          unit.tokenScopes.set(i, scope);
+          break;
+        }
+        let postponed = false;
+        if (!tokens[kwIdx].escaped && tokens[kwIdx].lower === "postponed") {
+          postponed = true;
+          kwIdx++;
+        }
+        const kwTok = tokens[kwIdx];
+        const kw = kwTok && !kwTok.escaped ? kwTok.lower : "";
+        if (kw === "process") {
+          const procScope = newScope(unit, scope, tok, "process", labelTok?.value);
+          assignScopeRange(unit, scope, i, kwIdx + 1);
+          let cursor = kwIdx + 1;
+          if (tokens[cursor]?.value === "(" && pairs.has(cursor)) {
+            const closeParen = pairs.get(cursor);
+            assignScopeRange(unit, scope, cursor, closeParen + 1);
+            cursor = closeParen + 1;
+          }
+          if (tokens[cursor] && !tokens[cursor].escaped && tokens[cursor].lower === "is") {
+            unit.tokenScopes.set(cursor, procScope);
+            cursor++;
+          }
+          cursor = parseDeclarativeRegion(
+            unit,
+            procScope,
+            cursor,
+            limit,
+            (idx) => !tokens[idx].escaped && (tokens[idx].lower === "begin" || tokens[idx].lower === "end")
+          );
+          if (cursor < limit && !tokens[cursor].escaped && tokens[cursor].lower === "begin") {
+            unit.tokenScopes.set(cursor, procScope);
+            cursor++;
+          }
+          const endIdx = scanSequentialStatements(unit, procScope, cursor, limit, (idx) => {
+            if (tokens[idx].escaped || tokens[idx].lower !== "end") return false;
+            const n1 = !tokens[idx + 1]?.escaped ? tokens[idx + 1]?.lower : "";
+            const n2 = !tokens[idx + 2]?.escaped ? tokens[idx + 2]?.lower : "";
+            return n1 === "process" || n1 === "postponed" && n2 === "process";
+          });
+          const semi2 = statementEnd(tokens, pairs, endIdx, limit);
+          procScope.end = tokens[Math.min(semi2, tokens.length - 1)]?.end ?? unit.bodyEnd;
+          assignScopeRange(unit, procScope, endIdx, Math.min(semi2 + 1, limit));
+          i = Math.min(semi2 + 1, limit);
+          continue;
+        }
+        if (!postponed && kw === "for") {
+          let genKw = kwIdx + 1;
+          while (genKw < limit) {
+            if (["(", "[", "{"].includes(tokens[genKw].value) && pairs.has(genKw)) {
+              genKw = pairs.get(genKw) + 1;
+              continue;
+            }
+            if (!tokens[genKw].escaped && tokens[genKw].lower === "generate") break;
+            if (tokens[genKw].value === ";") break;
+            genKw++;
+          }
+          if (genKw < limit && !tokens[genKw].escaped && tokens[genKw].lower === "generate") {
+            const genScope = newScope(unit, scope, tok, "generate", labelTok?.value);
+            assignScopeRange(unit, scope, i, genKw + 1);
+            if (isIdentToken(tokens[kwIdx + 1]) && !tokens[kwIdx + 2]?.escaped && tokens[kwIdx + 2]?.lower === "in") {
+              addSymbol(unit, genScope, tokens[kwIdx + 1], "parameter");
+              unit.tokenScopes.set(kwIdx + 1, genScope);
+            }
+            const isEndGen = (idx) => !tokens[idx].escaped && tokens[idx].lower === "end" && !tokens[idx + 1]?.escaped && tokens[idx + 1]?.lower === "generate";
+            const endIdx = parseGenerateBody(unit, genScope, genKw + 1, limit, isEndGen);
+            const semi2 = statementEnd(tokens, pairs, endIdx, limit);
+            genScope.end = tokens[Math.min(semi2, tokens.length - 1)]?.end ?? unit.bodyEnd;
+            assignScopeRange(unit, genScope, endIdx, Math.min(semi2 + 1, limit));
+            i = Math.min(semi2 + 1, limit);
+            continue;
+          }
+        }
+        if (!postponed && kw === "if") {
+          let genKw = kwIdx + 1;
+          while (genKw < limit) {
+            if (["(", "[", "{"].includes(tokens[genKw].value) && pairs.has(genKw)) {
+              genKw = pairs.get(genKw) + 1;
+              continue;
+            }
+            if (!tokens[genKw].escaped && tokens[genKw].lower === "generate") break;
+            if (tokens[genKw].value === ";") break;
+            genKw++;
+          }
+          if (genKw < limit && !tokens[genKw].escaped && tokens[genKw].lower === "generate") {
+            const outerGen = newScope(unit, scope, tok, "generate", labelTok?.value);
+            assignScopeRange(unit, scope, i, genKw + 1);
+            let cursor = genKw + 1;
+            const isEndGen = (idx) => !tokens[idx].escaped && tokens[idx].lower === "end" && !tokens[idx + 1]?.escaped && tokens[idx + 1]?.lower === "generate";
+            const isBranch = (idx) => !tokens[idx].escaped && (tokens[idx].lower === "elsif" || tokens[idx].lower === "else");
+            while (cursor < limit && !isEndGen(cursor)) {
+              const branchScope = newScope(unit, outerGen, tokens[cursor] || tok, "generate", void 0);
+              cursor = parseGenerateBody(unit, branchScope, cursor, limit, (idx) => isEndGen(idx) || isBranch(idx));
+              branchScope.end = tokens[Math.max(0, cursor - 1)]?.end ?? unit.bodyEnd;
+              if (cursor < limit && isBranch(cursor)) {
+                let nextGen = cursor + 1;
+                while (nextGen < limit && !(!tokens[nextGen].escaped && tokens[nextGen].lower === "generate") && !isEndGen(nextGen)) {
+                  if (["(", "[", "{"].includes(tokens[nextGen].value) && pairs.has(nextGen)) {
+                    nextGen = pairs.get(nextGen) + 1;
+                    continue;
+                  }
+                  nextGen++;
+                }
+                assignScopeRange(unit, outerGen, cursor, Math.min(nextGen + 1, limit));
+                cursor = nextGen < limit && !isEndGen(nextGen) ? nextGen + 1 : nextGen;
+              }
+            }
+            const semi2 = statementEnd(tokens, pairs, cursor, limit);
+            outerGen.end = tokens[Math.min(semi2, tokens.length - 1)]?.end ?? unit.bodyEnd;
+            assignScopeRange(unit, outerGen, cursor, Math.min(semi2 + 1, limit));
+            i = Math.min(semi2 + 1, limit);
+            continue;
+          }
+        }
+        if (!postponed && kw === "case") {
+          let genKw = kwIdx + 1;
+          while (genKw < limit) {
+            if (["(", "[", "{"].includes(tokens[genKw].value) && pairs.has(genKw)) {
+              genKw = pairs.get(genKw) + 1;
+              continue;
+            }
+            if (!tokens[genKw].escaped && tokens[genKw].lower === "generate") break;
+            if (tokens[genKw].value === ";") break;
+            genKw++;
+          }
+          if (genKw < limit && !tokens[genKw].escaped && tokens[genKw].lower === "generate") {
+            const outerGen = newScope(unit, scope, tok, "generate", labelTok?.value);
+            assignScopeRange(unit, scope, i, genKw + 1);
+            let cursor = genKw + 1;
+            const isEndGen = (idx) => !tokens[idx].escaped && tokens[idx].lower === "end" && !tokens[idx + 1]?.escaped && tokens[idx + 1]?.lower === "generate";
+            const isWhen = (idx) => !tokens[idx].escaped && tokens[idx].lower === "when";
+            while (cursor < limit && !isEndGen(cursor)) {
+              if (isWhen(cursor)) {
+                let arrow = cursor + 1;
+                while (arrow < limit && tokens[arrow].value !== "=>" && !isEndGen(arrow)) {
+                  if (["(", "[", "{"].includes(tokens[arrow].value) && pairs.has(arrow)) {
+                    arrow = pairs.get(arrow) + 1;
+                    continue;
+                  }
+                  arrow++;
+                }
+                assignScopeRange(unit, outerGen, cursor, Math.min(arrow + 1, limit));
+                cursor = Math.min(arrow + 1, limit);
+              }
+              const branchScope = newScope(unit, outerGen, tokens[cursor] || tok, "generate", void 0);
+              cursor = parseGenerateBody(unit, branchScope, cursor, limit, (idx) => isEndGen(idx) || isWhen(idx));
+              branchScope.end = tokens[Math.max(0, cursor - 1)]?.end ?? unit.bodyEnd;
+            }
+            const semi2 = statementEnd(tokens, pairs, cursor, limit);
+            outerGen.end = tokens[Math.min(semi2, tokens.length - 1)]?.end ?? unit.bodyEnd;
+            assignScopeRange(unit, outerGen, cursor, Math.min(semi2 + 1, limit));
+            i = Math.min(semi2 + 1, limit);
+            continue;
+          }
+        }
+        if (!postponed && kw === "block") {
+          const blkScope = newScope(unit, scope, tok, "block", labelTok?.value);
+          assignScopeRange(unit, scope, i, kwIdx + 1);
+          let cursor = kwIdx + 1;
+          if (tokens[cursor]?.value === "(" && pairs.has(cursor)) {
+            const closeParen = pairs.get(cursor);
+            assignScopeRange(unit, scope, cursor, closeParen + 1);
+            cursor = closeParen + 1;
+          }
+          if (tokens[cursor] && !tokens[cursor].escaped && tokens[cursor].lower === "is") {
+            unit.tokenScopes.set(cursor, blkScope);
+            cursor++;
+          }
+          while (cursor < limit && !tokens[cursor].escaped && (tokens[cursor].lower === "generic" || tokens[cursor].lower === "port")) {
+            const gOrP = tokens[cursor].lower;
+            if (!tokens[cursor + 1]?.escaped && tokens[cursor + 1]?.lower === "map" && tokens[cursor + 2]?.value === "(" && pairs.has(cursor + 2)) {
+              const close = pairs.get(cursor + 2);
+              assignScopeRange(unit, blkScope, cursor, close + 1);
+              cursor = close + 1;
+              if (tokens[cursor]?.value === ";") {
+                unit.tokenScopes.set(cursor, blkScope);
+                cursor++;
+              }
+              continue;
+            }
+            if (tokens[cursor + 1]?.value === "(" && pairs.has(cursor + 1)) {
+              const close = pairs.get(cursor + 1);
+              parseInterfaceList(unit, blkScope, cursor + 1, close, gOrP === "generic" ? "parameter" : "port");
+              cursor = close + 1;
+              if (tokens[cursor]?.value === ";") {
+                unit.tokenScopes.set(cursor, blkScope);
+                cursor++;
+              }
+              continue;
+            }
+            break;
+          }
+          cursor = parseDeclarativeRegion(
+            unit,
+            blkScope,
+            cursor,
+            limit,
+            (idx) => !tokens[idx].escaped && (tokens[idx].lower === "begin" || tokens[idx].lower === "end")
+          );
+          if (cursor < limit && !tokens[cursor].escaped && tokens[cursor].lower === "begin") {
+            unit.tokenScopes.set(cursor, blkScope);
+            cursor++;
+          }
+          const endIdx = parseConcurrentStatements(
+            unit,
+            blkScope,
+            cursor,
+            limit,
+            (idx) => !tokens[idx].escaped && tokens[idx].lower === "end" && !tokens[idx + 1]?.escaped && tokens[idx + 1]?.lower === "block"
+          );
+          const semi2 = statementEnd(tokens, pairs, endIdx, limit);
+          blkScope.end = tokens[Math.min(semi2, tokens.length - 1)]?.end ?? unit.bodyEnd;
+          assignScopeRange(unit, blkScope, endIdx, Math.min(semi2 + 1, limit));
+          i = Math.min(semi2 + 1, limit);
+          continue;
+        }
+        if (hasLabel && !postponed && !CONCURRENT_CONTROL_WORDS.has(kw)) {
+          const nextAfterInst = tryParseInstantiation(unit, scope, i, limit);
+          if (nextAfterInst !== void 0) {
+            i = nextAfterInst;
+            continue;
+          }
+        }
+        const semi = statementEnd(tokens, pairs, i, limit);
+        if (semi > i) {
+          assignScopeRange(unit, scope, i, Math.min(semi + 1, limit));
+          i = Math.min(semi + 1, limit);
+        } else {
+          unit.tokenScopes.set(i, scope);
+          i++;
+        }
+      }
+      return limit;
+    }
+    function isUnitEnd(tokens, idx) {
+      if (tokens[idx]?.escaped || tokens[idx]?.lower !== "end") return false;
+      const next = !tokens[idx + 1]?.escaped ? tokens[idx + 1]?.lower : "";
+      if (["if", "case", "loop", "record", "units", "protected", "component", "process", "block", "generate", "for"].includes(next)) {
+        return false;
+      }
+      if (next === "postponed" && !tokens[idx + 2]?.escaped && tokens[idx + 2]?.lower === "process") return false;
+      return true;
+    }
+    function createBaseUnit(file, startToken, nameToken, kind) {
+      return {
+        ...location(file.path, nameToken, kind),
+        vhdl: true,
+        lowerName: symbolKey(nameToken),
+        bodyStart: startToken.start,
+        bodyEnd: file.text.length,
+        instances: [],
+        symbols: [],
+        warnings: [],
+        conditional: false,
+        file,
+        scopes: [],
+        tokenScopes: /* @__PURE__ */ new Map(),
+        excluded: /* @__PURE__ */ new Set(),
+        portAliases: [],
+        _uses: [],
+        _components: [],
+        _symbolTypes: /* @__PURE__ */ new Map(),
+        _recordFields: /* @__PURE__ */ new Map(),
+        _entityRefTokens: /* @__PURE__ */ new Set(),
+        _localRefTargets: /* @__PURE__ */ new Map()
+      };
+    }
+    function finalizeUnitEnd(unit, scope, endIdx, expectedKeyword, expectedNameTok, onEndNameMatch) {
+      const { tokens, pairs, text } = unit.file;
+      const limit = tokens.length;
+      if (endIdx >= limit) {
+        unit.bodyEnd = text.length;
+        scope.end = text.length;
+        return limit;
+      }
+      let k = endIdx + 1;
+      if (expectedKeyword && !tokens[k]?.escaped && tokens[k]?.lower === expectedKeyword) k++;
+      if (expectedKeyword === "package" && !tokens[k]?.escaped && tokens[k]?.lower === "body") k++;
+      if (expectedNameTok && isIdentToken(tokens[k]) && symbolKey(tokens[k]) === symbolKey(expectedNameTok)) {
+        onEndNameMatch?.(tokens[k]);
+      }
+      const semi = statementEnd(tokens, pairs, endIdx, limit);
+      const lastTokIdx = semi < limit ? semi : limit - 1;
+      const endOffset = tokens[lastTokIdx]?.end ?? text.length;
+      unit.bodyEnd = Math.max(unit.bodyEnd === text.length ? 0 : unit.bodyEnd, endOffset);
+      scope.end = endOffset;
+      assignScopeRange(unit, scope, endIdx, Math.min(semi + 1, limit));
+      return Math.min(semi + 1, limit);
+    }
+    function parseEntity(file, entityIdx, pendingUses) {
+      const { tokens, pairs } = file;
+      const limit = tokens.length;
+      const nameTok = tokens[entityIdx + 1];
+      const mod = createBaseUnit(file, tokens[entityIdx], nameTok, "module");
+      mod._uses.push(...pendingUses);
+      const root = newScope(mod, null, tokens[entityIdx], "module", mod.name);
+      root._uses.push(...pendingUses);
+      let i = entityIdx + 2;
+      if (tokens[i] && !tokens[i].escaped && tokens[i].lower === "is") i++;
+      assignScopeRange(mod, root, entityIdx, i);
+      while (i < limit && !tokens[i].escaped && (tokens[i].lower === "generic" || tokens[i].lower === "port")) {
+        const gOrP = tokens[i].lower;
+        if (tokens[i + 1]?.value === "(" && pairs.has(i + 1)) {
+          mod.tokenScopes.set(i, root);
+          const closeParen = pairs.get(i + 1);
+          parseInterfaceList(mod, root, i + 1, closeParen, gOrP === "generic" ? "parameter" : "port");
+          i = closeParen + 1;
+          if (tokens[i]?.value === ";") {
+            mod.tokenScopes.set(i, root);
+            i++;
+          }
+          continue;
+        }
+        break;
+      }
+      i = parseDeclarativeRegion(
+        mod,
+        root,
+        i,
+        limit,
+        (idx) => isUnitEnd(tokens, idx) || !tokens[idx].escaped && tokens[idx].lower === "begin"
+      );
+      if (i < limit && !tokens[i].escaped && tokens[i].lower === "begin") {
+        mod.tokenScopes.set(i, root);
+        i = parseConcurrentStatements(mod, root, i + 1, limit, (idx) => isUnitEnd(tokens, idx));
+      }
+      mod.bodyEnd = 0;
+      const nextIndex = finalizeUnitEnd(mod, root, i, "entity", nameTok, (endNameTok) => {
+        mod._entityRefTokens.add(endNameTok.start);
+      });
+      return { mod, nextIndex };
+    }
+    function parseArchitectureInto(targetUnit, parentScope, archIdx, archUses) {
+      const { tokens, text } = targetUnit.file;
+      const limit = tokens.length;
+      targetUnit.bodyEnd = text.length;
+      const archNameTok = tokens[archIdx + 1];
+      const entityNameTok = tokens[archIdx + 3];
+      const archSym = addSymbol(targetUnit, parentScope, archNameTok, "architecture");
+      targetUnit.archSymbol = archSym;
+      targetUnit._entityRefTokens.add(entityNameTok.start);
+      const archScope = newScope(targetUnit, parentScope, tokens[archIdx], "architecture", archNameTok.value);
+      archScope._uses.push(...archUses);
+      let i = archIdx + 4;
+      if (tokens[i] && !tokens[i].escaped && tokens[i].lower === "is") i++;
+      assignScopeRange(targetUnit, archScope, archIdx, i);
+      i = parseDeclarativeRegion(
+        targetUnit,
+        archScope,
+        i,
+        limit,
+        (idx) => isUnitEnd(tokens, idx) || !tokens[idx].escaped && tokens[idx].lower === "begin"
+      );
+      if (i < limit && !tokens[i].escaped && tokens[i].lower === "begin") {
+        targetUnit.tokenScopes.set(i, archScope);
+        i = parseConcurrentStatements(targetUnit, archScope, i + 1, limit, (idx) => isUnitEnd(tokens, idx));
+      }
+      targetUnit.bodyEnd = 0;
+      const nextIndex = finalizeUnitEnd(targetUnit, archScope, i, "architecture", archNameTok, (endArchTok) => {
+        targetUnit._localRefTargets.set(endArchTok.start, archSym);
+      });
+      if (targetUnit.scopes.some((s) => s.generated) && !targetUnit.warnings.includes(GENERATE_WARNING)) {
+        targetUnit.warnings.push(GENERATE_WARNING);
+      }
+      return nextIndex;
+    }
+    function parsePackageUnit(file, pkgIdx, pendingUses, sameFilePackages) {
+      const { tokens, pairs } = file;
+      const limit = tokens.length;
+      const isBody = !tokens[pkgIdx + 1]?.escaped && tokens[pkgIdx + 1]?.lower === "body";
+      const nameIdx = isBody ? pkgIdx + 2 : pkgIdx + 1;
+      const nameTok = tokens[nameIdx];
+      if (!isIdentToken(nameTok)) {
+        const semi = statementEnd(tokens, pairs, pkgIdx + 1, limit);
+        return { pkg: void 0, nextIndex: Math.min(semi + 1, limit) };
+      }
+      let isKwIdx = nameIdx + 1;
+      if (!isBody && tokens[isKwIdx] && !tokens[isKwIdx].escaped && tokens[isKwIdx].lower === "is" && tokens[isKwIdx + 1] && !tokens[isKwIdx + 1].escaped && tokens[isKwIdx + 1].lower === "new") {
+        const semi = statementEnd(tokens, pairs, isKwIdx + 2, limit);
+        const pkgAlias = createBaseUnit(file, tokens[pkgIdx], nameTok, "package");
+        pkgAlias.isBody = false;
+        pkgAlias.bodyEnd = tokens[Math.min(semi, limit - 1)]?.end ?? file.text.length;
+        const root2 = newScope(pkgAlias, null, tokens[pkgIdx], "package", pkgAlias.name);
+        assignScopeRange(pkgAlias, root2, pkgIdx, Math.min(semi + 1, limit));
+        return { pkg: pkgAlias, nextIndex: Math.min(semi + 1, limit) };
+      }
+      const pkg = createBaseUnit(file, tokens[pkgIdx], nameTok, "package");
+      pkg.isBody = isBody;
+      pkg._uses.push(...pendingUses);
+      const headerPkg = isBody ? sameFilePackages.get(pkg.lowerName) : void 0;
+      const root = newScope(pkg, headerPkg ? headerPkg.scopes[0] : null, tokens[pkgIdx], isBody ? "package_body" : "package", pkg.name);
+      root._uses.push(...pendingUses);
+      let i = nameIdx + 1;
+      if (tokens[i] && !tokens[i].escaped && tokens[i].lower === "is") i++;
+      assignScopeRange(pkg, root, pkgIdx, i);
+      while (i < limit && !tokens[i].escaped && tokens[i].lower === "generic") {
+        if (!tokens[i + 1]?.escaped && tokens[i + 1]?.lower === "map" && tokens[i + 2]?.value === "(" && pairs.has(i + 2)) {
+          const closeParen = pairs.get(i + 2);
+          assignScopeRange(pkg, root, i, closeParen + 1);
+          i = closeParen + 1;
+          if (tokens[i]?.value === ";") {
+            pkg.tokenScopes.set(i, root);
+            i++;
+          }
+          continue;
+        }
+        if (tokens[i + 1]?.value === "(" && pairs.has(i + 1)) {
+          const closeParen = pairs.get(i + 1);
+          parseInterfaceList(pkg, root, i + 1, closeParen, "parameter");
+          i = closeParen + 1;
+          if (tokens[i]?.value === ";") {
+            pkg.tokenScopes.set(i, root);
+            i++;
+          }
+          continue;
+        }
+        break;
+      }
+      i = parseDeclarativeRegion(pkg, root, i, limit, (idx) => isUnitEnd(tokens, idx));
+      pkg.bodyEnd = 0;
+      const nextIndex = finalizeUnitEnd(pkg, root, i, "package", nameTok, (endNameTok) => {
+        pkg._entityRefTokens.add(endNameTok.start);
+      });
+      return { pkg, nextIndex };
+    }
+    function skipConfigurationOrContext(tokens, pairs, startIdx) {
+      const limit = tokens.length;
+      const kw = tokens[startIdx].lower;
+      if (kw === "context") {
+        const semi = statementEnd(tokens, pairs, startIdx + 1, limit);
+        let hasIs = false;
+        for (let k = startIdx + 1; k < semi; k++) {
+          if (!tokens[k].escaped && tokens[k].lower === "is") {
+            hasIs = true;
+            break;
+          }
+        }
+        if (!hasIs) return Math.min(semi + 1, limit);
+      }
+      let i = startIdx + 1;
+      let forDepth = 0;
+      while (i < limit) {
+        if (!tokens[i].escaped && tokens[i].lower === "for") {
+          forDepth++;
+          i++;
+          continue;
+        }
+        if (!tokens[i].escaped && tokens[i].lower === "end") {
+          const next = !tokens[i + 1]?.escaped ? tokens[i + 1]?.lower : "";
+          if (next === "for" && forDepth > 0) {
+            forDepth--;
+            i = Math.min(statementEnd(tokens, pairs, i, limit) + 1, limit);
+            continue;
+          }
+          if (forDepth === 0 && (next === kw || next !== "for")) {
+            return Math.min(statementEnd(tokens, pairs, i, limit) + 1, limit);
+          }
+        }
+        i++;
+      }
+      return limit;
+    }
+    function parseVhdlFile(filePath, text) {
+      const { tokens, hasDirectives } = tokenizeVhdl(text);
+      const pairs = matchingPairs(tokens);
+      const file = {
+        path: filePath,
+        text,
+        tokens,
+        hasDirectives,
+        pairs,
+        vhdl: true,
+        modules: [],
+        architectures: [],
+        configurations: [],
+        packages: [],
+        uses: []
+      };
+      const sameFilePackages = /* @__PURE__ */ new Map();
+      let pendingUses = [];
+      let i = 0;
+      while (i < tokens.length) {
+        const tok = tokens[i];
+        const word = !tok.escaped ? tok.lower : "";
+        if (word === "library") {
+          i = Math.min(statementEnd(tokens, pairs, i + 1, tokens.length) + 1, tokens.length);
+          continue;
+        }
+        if (word === "use") {
+          const { uses, nextIndex } = parseUseStatement(tokens, pairs, i, tokens.length);
+          pendingUses.push(...uses);
+          file.uses.push(...uses);
+          i = nextIndex;
+          continue;
+        }
+        if (word === "entity" && isIdentToken(tokens[i + 1])) {
+          const { mod, nextIndex } = parseEntity(file, i, pendingUses);
+          pendingUses = [];
+          file.modules.push(mod);
+          i = nextIndex;
+          continue;
+        }
+        if (word === "architecture" && isIdentToken(tokens[i + 1]) && !tokens[i + 2]?.escaped && tokens[i + 2]?.lower === "of" && isIdentToken(tokens[i + 3])) {
+          const archUses = pendingUses;
+          pendingUses = [];
+          const entityKey = symbolKey(tokens[i + 3]);
+          const archUnit = createBaseUnit(file, tok, tokens[i + 3], "module");
+          archUnit.isStandaloneArch = true;
+          archUnit.archName = tokens[i + 1].value;
+          archUnit.archKey = symbolKey(tokens[i + 1]);
+          archUnit.entityName = tokens[i + 3].value;
+          archUnit.entityLowerName = entityKey;
+          archUnit._uses.push(...archUses);
+          const root = newScope(archUnit, null, tok, "module", archUnit.entityName);
+          archUnit.bodyEnd = 0;
+          i = parseArchitectureInto(archUnit, root, i, archUses);
+          file.architectures.push(archUnit);
+          continue;
+        }
+        if (word === "package") {
+          const pkgUses = pendingUses;
+          pendingUses = [];
+          const { pkg, nextIndex } = parsePackageUnit(file, i, pkgUses, sameFilePackages);
+          if (pkg) {
+            file.packages.push(pkg);
+            if (!pkg.isBody) sameFilePackages.set(pkg.lowerName, pkg);
+          }
+          i = nextIndex;
+          continue;
+        }
+        if (word === "configuration" && isIdentToken(tokens[i + 1]) && tokens[i + 2]?.lower === "of" && isIdentToken(tokens[i + 3]) && tokens[i + 4]?.lower === "is") {
+          const end = skipConfigurationOrContext(tokens, pairs, i);
+          file.configurations.push(readConfiguration(tokens, pairs, i, end));
+          pendingUses = [];
+          i = end;
+          continue;
+        }
+        if (word === "context") {
+          pendingUses = [];
+          i = skipConfigurationOrContext(tokens, pairs, i);
+          continue;
+        }
+        i++;
+      }
+      for (const mod of file.modules) {
+        mod._ownInstances = [...mod.instances];
+        mod._ownSymbols = [...mod.symbols];
+        mod._ownWarnings = [...mod.warnings];
+      }
+      file.units = [...file.modules, ...file.architectures, ...file.packages].sort((a, b) => a.bodyStart - b.bodyStart);
+      return file;
+    }
+    function vhdlConnectionExpression(text, port) {
+      if (typeof text !== "string" || !port || port.conditional || port.implicit) return void 0;
+      const start = port.expressionStart;
+      const end = port.expressionEnd;
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > text.length) {
+        return void 0;
+      }
+      const { tokens } = tokenizeVhdl(text.slice(start, end));
+      if (!tokens.length) return void 0;
+      if (tokens.length === 1 && !tokens[0].escaped && tokens[0].lower === "open") return void 0;
+      return {
+        ...port,
+        start: start + tokens[0].start,
+        end: start + tokens.at(-1).end
+      };
+    }
+    module2.exports = {
+      tokenizeVhdl,
+      parseVhdlFile,
+      vhdlConnectionExpression,
+      symbolKey,
+      matchingBinding
+    };
+  }
+});
+
 // src/indexer.js
 var require_indexer = __commonJS({
   "src/indexer.js"(exports2, module2) {
     "use strict";
     var path2 = require("node:path");
+    var { parseVhdlFile, vhdlConnectionExpression, matchingBinding, symbolKey: vhdlSymbolKey } = require_vhdl_indexer();
+    function isVhdlPath(filePath) {
+      return /\.(?:vhd|vhdl)$/i.test(filePath);
+    }
     function fileKey(filePath) {
       const windowsPath = process.platform === "win32" || /^[A-Za-z]:[\\/]/.test(filePath) || /^\\\\/.test(filePath);
       return windowsPath ? path2.win32.resolve(filePath).toLowerCase() : path2.resolve(filePath);
@@ -2133,6 +3910,7 @@ var require_indexer = __commonJS({
       return result;
     }
     function connectionExpression(text, port) {
+      if (port?.vhdl) return vhdlConnectionExpression(text, port);
       if (typeof text !== "string" || !port || port.conditional) return void 0;
       if (port.implicit) {
         if (!Number.isInteger(port.start) || !Number.isInteger(port.end) || port.start < 0 || port.end <= port.start || port.end > text.length) return void 0;
@@ -2176,6 +3954,8 @@ var require_indexer = __commonJS({
         parameters = namedConnections(mod, i + 2, end, "parameter");
         i = end + 1;
       }
+      let enclosingBlock = scope;
+      while (enclosingBlock && enclosingBlock.kind !== "block") enclosingBlock = enclosingBlock.parent;
       const instances = [];
       do {
         const name = tokens[i];
@@ -2192,6 +3972,7 @@ var require_indexer = __commonJS({
           typeEnd: type.end,
           conditionalContext: type.conditionalContext,
           parameterized: tokens[start + 1]?.value === "#",
+          enclosingBlockStart: enclosingBlock?.start,
           scopeId: scope.id,
           conditional: !!type.conditional || scope.generated,
           ports: namedConnections(mod, i + 1, end, "port"),
@@ -2275,6 +4056,7 @@ var require_indexer = __commonJS({
       return Math.min(statementEnd(tokens, pairs, start, limit) + 1, limit);
     }
     function conditionalSourceRanges(mod) {
+      if (mod.vhdl) return mod.scopes.filter((s) => s.kind === "generate").map((s) => [s.start, s.end]);
       const { tokens, pairs } = mod.file;
       const ranges = [];
       for (let i = 0; i < tokens.length; i++) {
@@ -2286,6 +4068,7 @@ var require_indexer = __commonJS({
       return ranges;
     }
     function localConditionalRanges(mod) {
+      if (mod.vhdl) return mod.scopes.filter((s) => s.kind === "generate").map((s) => [s.start, s.end]);
       const { tokens, pairs } = mod.file;
       const procedural = [];
       for (let i = 0; i < tokens.length; i++) {
@@ -2312,23 +4095,80 @@ var require_indexer = __commonJS({
         return !procedural.some(([from, to]) => start >= from && start < to);
       });
     }
+    function vhdlSymbolsIn(scope, token) {
+      const target = vhdlSymbolKey(token);
+      for (let current = scope; current; current = current.parent) {
+        const matches = current.symbols.filter((s) => vhdlSymbolKey(s) === target);
+        if (matches.length) return matches;
+      }
+      return [];
+    }
+    function vhdlInstanceIn(scope, token) {
+      const target = vhdlSymbolKey(token);
+      for (let current = scope; current; current = current.parent) {
+        const matches = current.instances.filter((s) => vhdlSymbolKey(s) === target);
+        if (matches.length) return matches;
+      }
+      return [];
+    }
+    function unitContains(unit, from, to = from) {
+      return from >= unit.bodyStart && to <= unit.bodyEnd;
+    }
+    function unitOverlaps(unit, from, to) {
+      return unit.bodyStart < to && unit.bodyEnd > from;
+    }
+    function parseAnyFile(filePath, text) {
+      return isVhdlPath(filePath) ? parseVhdlFile(filePath, text) : parseFile(filePath, text);
+    }
     var HdlIndex = class {
       constructor() {
         this._files = /* @__PURE__ */ new Map();
         this._modules = [];
         this._byName = /* @__PURE__ */ new Map();
+        this._byLowerName = /* @__PURE__ */ new Map();
+        this._packagesByLower = /* @__PURE__ */ new Map();
       }
-      _publicModule({ file, scopes, tokenScopes, excluded, portAliases, ...mod }) {
-        return { ...mod };
+      _publicModule({
+        file,
+        scopes,
+        tokenScopes,
+        excluded,
+        portAliases,
+        lowerName,
+        entityLowerName,
+        entityName,
+        archName,
+        archSymbol,
+        archKey,
+        isStandaloneArch,
+        isBody,
+        _conditionalRanges,
+        _instanceTokens,
+        _uses,
+        _components,
+        _symbolTypes,
+        _recordFields,
+        _entityRefTokens,
+        _localRefTargets,
+        _ownInstances,
+        _ownSymbols,
+        _ownWarnings,
+        _linkedArchs,
+        _linkedEntity,
+        _linkedHeader,
+        _combinedBodyEnd,
+        ...mod
+      }) {
+        return { ...mod, bodyEnd: _combinedBodyEnd ?? mod.bodyEnd };
       }
       update(filePath, text) {
-        const parsed = parseFile(filePath, text);
+        const parsed = parseAnyFile(filePath, text);
         this._files.set(fileKey(filePath), parsed);
         this._rebuild();
         return parsed.modules.map((mod) => this._publicModule(mod));
       }
       updateBatch(entries) {
-        for (const [filePath, text] of entries) this._files.set(fileKey(filePath), parseFile(filePath, text));
+        for (const [filePath, text] of entries) this._files.set(fileKey(filePath), parseAnyFile(filePath, text));
         this._rebuild();
       }
       remove(filePath) {
@@ -2340,31 +4180,179 @@ var require_indexer = __commonJS({
         this._rebuild();
       }
       _rebuild() {
-        this._modules = [...this._files.values()].flatMap((file) => file.modules);
+        this._packagesByLower = /* @__PURE__ */ new Map();
+        const vhdlEntitiesByKey = /* @__PURE__ */ new Map();
+        const configurations = /* @__PURE__ */ new Map();
+        for (const file of this._files.values()) {
+          if (!file.vhdl) continue;
+          for (const cfg of file.configurations) configurations.set(cfg.name, cfg);
+          for (const mod of file.modules) {
+            mod.instances = [...mod._ownInstances];
+            mod.symbols = [...mod._ownSymbols];
+            mod.warnings = [...mod._ownWarnings];
+            mod._linkedArchs = [];
+            if (!vhdlEntitiesByKey.has(mod.lowerName)) vhdlEntitiesByKey.set(mod.lowerName, []);
+            vhdlEntitiesByKey.get(mod.lowerName).push(mod);
+          }
+          for (const arch of file.architectures) {
+            arch._linkedEntity = void 0;
+            arch.scopes[0].parent = null;
+          }
+          for (const pkg of file.packages) {
+            if (!pkg.isBody) {
+              if (!this._packagesByLower.has(pkg.lowerName)) this._packagesByLower.set(pkg.lowerName, []);
+              this._packagesByLower.get(pkg.lowerName).push(pkg);
+            }
+          }
+        }
+        for (const file of this._files.values()) {
+          if (!file.vhdl) continue;
+          for (const pkg of file.packages) {
+            if (!pkg.isBody) continue;
+            const sameFileHdr = file.packages.find((p) => !p.isBody && p.lowerName === pkg.lowerName);
+            const hdr = sameFileHdr || (this._packagesByLower.get(pkg.lowerName) || [])[0];
+            pkg._linkedHeader = hdr;
+            pkg.scopes[0].parent = hdr ? hdr.scopes[0] : null;
+          }
+        }
+        const orphanArchs = [];
+        for (const file of this._files.values()) {
+          if (!file.vhdl) continue;
+          for (const unit of [...file.modules, ...file.architectures]) {
+            for (const inst of unit._ownInstances || unit.instances) {
+              if (!inst.configuration) continue;
+              const cfg = configurations.get(inst.configuration);
+              inst.type = cfg?.entity.value ?? inst.configurationName;
+              inst.architecture = cfg?.architecture;
+            }
+          }
+          for (const arch of file.architectures) {
+            const owners = vhdlEntitiesByKey.get(arch.entityLowerName) || [];
+            const owner = owners.find((candidate) => candidate.file === file) || (owners.length === 1 ? owners[0] : void 0);
+            if (owner) {
+              arch._linkedEntity = owner;
+              arch.scopes[0].parent = owner.scopes[0];
+              owner._linkedArchs.push(arch);
+              owner.instances.push(...arch.instances);
+              owner.symbols.push(...arch.symbols);
+              for (const warning of arch.warnings) {
+                if (!owner.warnings.includes(warning)) owner.warnings.push(warning);
+              }
+            } else {
+              orphanArchs.push(arch);
+            }
+          }
+        }
+        for (const file of this._files.values()) {
+          if (!file.vhdl) continue;
+          let owner;
+          for (const unit of file.units) {
+            if (unit._linkedEntity && owner === unit._linkedEntity) owner._combinedBodyEnd = unit.bodyEnd;
+            else {
+              owner = unit.kind === "module" && !unit.isStandaloneArch ? unit : void 0;
+              if (owner) owner._combinedBodyEnd = owner.bodyEnd;
+            }
+          }
+        }
+        this._modules = [...[...this._files.values()].flatMap((file) => file.modules), ...orphanArchs];
         this._byName = /* @__PURE__ */ new Map();
+        this._byLowerName = /* @__PURE__ */ new Map();
         for (const mod of this._modules) {
           if (!this._byName.has(mod.name)) this._byName.set(mod.name, []);
           this._byName.get(mod.name).push(mod);
+          const lower = mod.name.toLowerCase();
+          if (!this._byLowerName.has(lower)) this._byLowerName.set(lower, []);
+          this._byLowerName.get(lower).push(mod);
+        }
+        for (const file of this._files.values()) {
+          if (!file.vhdl) continue;
+          for (const unit of file.units) {
+            const configs = unit.isStandaloneArch ? [...configurations.values()].filter((cfg) => cfg.architecture === unit.archKey && vhdlSymbolKey(cfg.entity) === unit.entityLowerName && cfg.bindings.length) : [];
+            unit._instanceTokens = /* @__PURE__ */ new Map();
+            for (const inst of unit._ownInstances || unit.instances) {
+              for (const start of [inst.start, inst.typeStart, inst.architectureStart]) {
+                if (start !== void 0) unit._instanceTokens.set(start, { inst });
+              }
+              for (const conn of [...inst.ports, ...inst.parameters]) {
+                if (conn.formalCandidates) {
+                  const [outer, inner] = conn.formalCandidates;
+                  const members = this._matchingModules(inst.type, true).flatMap((m) => m.scopes[0].symbols);
+                  const componentMembers = this._vhdlFindComponents(unit, unit.scopes[inst.scopeId], inst.componentName, inst.typeEscaped).flatMap((component) => component.symbols);
+                  const outerIsFormal = [...members, ...componentMembers].some((s) => s.kind === conn.kind && vhdlSymbolKey(s) === vhdlSymbolKey(outer));
+                  Object.assign(conn, location(unit.path, outerIsFormal ? outer : inner, conn.kind));
+                }
+                unit._instanceTokens.set(conn.start, { inst, conn });
+              }
+              inst.variants = [];
+              if (!["component", "implicit"].includes(inst.form)) continue;
+              for (const cfg of configs) {
+                const scoped = cfg.bindings.filter((b) => b.scopePath.length === inst.hierarchyScopes.length && b.scopePath.every((name, i) => name === inst.hierarchyScopes[i].key));
+                const binding = matchingBinding(scoped, inst.componentKey, vhdlSymbolKey(inst));
+                if (!binding) continue;
+                const childCfg = binding.form === "configuration" ? configurations.get(vhdlSymbolKey(binding.target)) : void 0;
+                const rename = (ports, names) => ports.map((p) => ({ ...p, boundName: names?.get(vhdlSymbolKey(p))?.value }));
+                inst.variants.push({
+                  type: childCfg?.entity.value ?? binding.target.value,
+                  architecture: childCfg?.architecture || binding.architecture,
+                  configuration: childCfg?.name,
+                  parentConfiguration: cfg.name,
+                  ports: rename(inst.ports, binding.maps.port),
+                  parameters: rename(inst.parameters, binding.maps.generic)
+                });
+              }
+            }
+          }
         }
       }
       modules() {
         return this._modules.map((mod) => this._publicModule(mod));
       }
+      // Slang omits unresolved mixed-language instances. Supplement only the
+      // immediate source block it reported, excluding any unconfirmed inner branch.
+      instancesInVerilogBlock(filePath, moduleStart, blockStart) {
+        const mod = this._files.get(fileKey(filePath))?.modules.find((m) => m.start === moduleStart);
+        if (!mod || mod.vhdl) return [];
+        mod._conditionalRanges ??= conditionalSourceRanges(mod);
+        return mod.instances.filter((inst) => inst.enclosingBlockStart === blockStart && !inst.conditionalContext && !mod._conditionalRanges.some(([start, end]) => start > (blockStart ?? -1) && start <= inst.bodyStart && inst.bodyEnd <= end));
+      }
+      documentUnits(filePath) {
+        const file = this._files.get(fileKey(filePath));
+        if (!file) return [];
+        if (!file.vhdl) return file.modules;
+        return file.units.map((unit) => unit.isStandaloneArch ? {
+          ...unit.archSymbol,
+          bodyStart: unit.bodyStart,
+          bodyEnd: unit.bodyEnd,
+          detail: "architecture of " + unit.entityName
+        } : unit);
+      }
+      _matchingModules(name, fromVhdl = false) {
+        if (!name) return [];
+        if (fromVhdl) return this._byLowerName.get(name.toLowerCase()) || [];
+        const exact = this._byName.get(name) || [];
+        const vhdlMatches = (this._byLowerName.get(name.toLowerCase()) || []).filter((mod) => mod.vhdl && mod.name !== name);
+        return vhdlMatches.length ? [...exact, ...vhdlMatches] : exact;
+      }
       hierarchyTarget(filePath, offset, endOffset = offset) {
         const file = this._files.get(fileKey(filePath));
-        if (!file || !file.modules.length) return void 0;
+        if (!file) return void 0;
+        const units = file.vhdl ? [...file.modules, ...file.architectures] : file.modules;
+        if (!units.length) return void 0;
         const from = Math.min(offset, endOffset);
         const to = Math.max(offset, endOffset);
-        const mod = file.modules.find((item) => from >= item.bodyStart && from <= item.bodyEnd) || file.modules.find((item) => item.bodyStart < to && item.bodyEnd > from) || (file.modules.length === 1 ? file.modules[0] : void 0);
-        if (!mod) return void 0;
-        const inst = from === to ? mod.instances.find((item) => from >= item.bodyStart && from <= item.bodyEnd) : mod.instances.find((item) => item.typeStart < to && item.end > from) || mod.instances.find((item) => item.bodyStart < to && item.bodyEnd > from);
+        const unit = units.find((item) => unitContains(item, from, from)) || units.find((item) => unitOverlaps(item, from, to)) || (units.length === 1 && !file.packages?.length ? units[0] : void 0);
+        if (!unit) return void 0;
+        const owner = unit._linkedEntity || unit;
+        const localInstances = file.vhdl ? unit._ownInstances || unit.instances : unit.instances;
+        const inst = from === to ? localInstances.find((item) => from >= item.bodyStart && from <= item.bodyEnd) : localInstances.find((item) => Math.min(item.start, item.typeStart) < to && Math.max(item.end, item.typeEnd) > from) || localInstances.find((item) => item.bodyStart < to && item.bodyEnd > from);
         if (inst) {
           return {
             kind: "instance",
-            parentModule: mod.name,
-            parentPath: mod.path,
-            parentStart: mod.start,
-            parentBodyStart: mod.bodyStart,
+            instancePath: inst.path,
+            parentModule: owner.name,
+            parentPath: owner.path,
+            parentStart: owner.start,
+            parentBodyStart: owner.bodyStart,
             instName: inst.name,
             moduleName: inst.type,
             start: inst.start,
@@ -2375,81 +4363,108 @@ var require_indexer = __commonJS({
         }
         return {
           kind: "module",
-          moduleName: mod.name,
-          path: mod.path,
-          start: mod.start,
-          end: mod.end,
-          bodyStart: mod.bodyStart
+          moduleName: owner.name,
+          path: owner.path,
+          start: owner.start,
+          end: owner.end,
+          bodyStart: owner.bodyStart,
+          ...unit.archKey ? { architecture: unit.archKey } : {}
         };
       }
-      _moduleLocations(name) {
-        return (this._byName.get(name) || []).map((mod) => location(mod.path, { start: mod.start, end: mod.end, value: mod.name }, "module"));
+      _moduleLocations(name, fromVhdl = false) {
+        return this._matchingModules(name, fromVhdl).map((mod) => location(mod.path, { start: mod.start, end: mod.end, value: mod.name }, "module"));
       }
-      _connectionDefinitions(instance, connection) {
-        return (this._byName.get(instance.type) || []).flatMap((mod) => mod.scopes[0].symbols.filter((symbol) => symbol.name === connection.name && symbol.kind === connection.kind));
+      _connectionDefinitions(instance, connection, parentUnit = void 0, scope = void 0) {
+        const fromVhdl = !!(parentUnit?.vhdl || instance.vhdl);
+        const targets = this._matchingModules(instance.type, fromVhdl);
+        if (targets.length) {
+          return targets.flatMap((mod) => {
+            const ci = !!(fromVhdl || mod.vhdl);
+            return mod.scopes[0].symbols.filter((symbol) => symbol.kind === connection.kind && (ci ? symbol.name.toLowerCase() === (connection.boundName || connection.name).toLowerCase() : symbol.name === connection.name));
+          });
+        }
+        if (fromVhdl && parentUnit) {
+          const comps = this._vhdlFindComponents(parentUnit, scope || parentUnit.scopes[0], instance.type, !!instance.typeEscaped);
+          return comps.flatMap((comp) => comp.symbols.filter((symbol) => symbol.kind === connection.kind && symbol.name.toLowerCase() === (connection.boundName || connection.name).toLowerCase()));
+        }
+        return [];
       }
       // A presentation span for an already-confirmed target, never a source of
       // semantic references. Keep the original word ranges intact for navigation.
       instancePreview(filePath, start, end) {
         const file = this._files.get(fileKey(filePath));
         if (!file) return void 0;
-        const matches = file.modules.flatMap((mod) => mod.instances).filter((instance2) => instance2.start === start && instance2.end === end);
+        const units = file.vhdl ? [...file.modules, ...file.architectures] : file.modules;
+        const matches = units.flatMap((u) => file.vhdl ? u._ownInstances || u.instances : u.instances).filter((instance2) => instance2.start === start && instance2.end === end);
         if (matches.length !== 1) return void 0;
         const instance = matches[0];
-        if (!/[\r\n]/.test(file.text.slice(instance.typeStart, instance.start))) return void 0;
-        return { path: file.path, start: instance.typeStart, end: instance.end };
+        const spanStart = Math.min(instance.typeStart, instance.start);
+        const spanEnd = Math.max(instance.typeEnd, instance.end);
+        if (!/[\r\n]/.test(file.text.slice(spanStart, spanEnd))) return void 0;
+        return { path: file.path, start: spanStart, end: spanEnd };
       }
       candidateSummaries(filePath, start, end) {
         const file = this._files.get(fileKey(filePath));
         if (!file || !Number.isInteger(start) || !Number.isInteger(end) || end <= start) return [];
+        const vhdlSpacedOps = /* @__PURE__ */ new Set(["=>", "<=", ":=", "/=", ">=", "<>", "??"]);
         const compact = (from, to) => {
           const tokens = file.tokens.filter((token) => token.start >= from && token.end <= to);
           let result2 = "", previous;
           for (const token of tokens) {
-            if (previous && token.start > previous.end && (previous.escaped || previous.kind !== "punctuation" && token.kind !== "punctuation" || previous.kind === "punctuation" && token.kind === "punctuation" && !/[()[\]{},.]/.test(previous.value + token.value))) result2 += " ";
+            if (previous && token.start > previous.end && (previous.escaped || file.vhdl && (vhdlSpacedOps.has(previous.value) || vhdlSpacedOps.has(token.value)) || previous.kind !== "punctuation" && token.kind !== "punctuation" || previous.kind === "punctuation" && token.kind === "punctuation" && !/[()[\]{},.]/.test(previous.value + token.value))) result2 += " ";
             result2 += file.text.slice(token.start, token.end).replace(/\r?\n/g, " ");
             previous = token;
           }
           return result2;
         };
         const result = [];
-        for (const mod of file.modules) for (const instance of mod.instances) {
-          const type = compact(instance.typeStart, instance.typeEnd);
-          const name = compact(instance.start, instance.end);
-          const add = (label, target, kind) => result.push({
-            label,
-            path: file.path,
-            start: target.start,
-            end: target.end,
-            kind,
-            parentModule: mod.name,
-            instance: instance.name
-          });
-          if (start === instance.start && end === instance.end || start === instance.typeStart && (end === instance.typeEnd || end === instance.end)) {
-            add(`${type}${instance.parameterized ? " #()" : ""} ${name} (`, instance, "instance");
-            continue;
-          }
-          for (const connection of [...instance.parameters, ...instance.ports]) {
-            const exact = start === connection.start && end === connection.end;
-            const expression = start >= connection.expressionStart && end <= connection.expressionEnd;
-            const whole = start === connection.connectionStart && end === connection.connectionEnd;
-            if (!exact && !expression && !whole) continue;
-            const part = connection.implicit ? "." + compact(connection.start, connection.end) : compact(connection.connectionStart, connection.connectionEnd);
-            if (!part) continue;
-            add(connection.kind === "parameter" ? `${type} #(${part}) ${name}` : `${type} ${name} (${part})`, connection, connection.kind);
+        const units = file.vhdl ? [...file.modules, ...file.architectures] : file.modules;
+        for (const unit of units) {
+          const ownerName = (unit._linkedEntity || unit).name;
+          const localInstances = file.vhdl ? unit._ownInstances || unit.instances : unit.instances;
+          for (const instance of localInstances) {
+            const type = compact(instance.typeStart, instance.typeEnd);
+            const name = compact(instance.start, instance.end);
+            const add = (label, target, kind) => result.push({
+              label,
+              path: file.path,
+              start: target.start,
+              end: target.end,
+              kind,
+              parentModule: ownerName,
+              instance: instance.name
+            });
+            if (start === instance.start && end === instance.end || start === instance.typeStart && (end === instance.typeEnd || end === instance.end) || instance.vhdl && start === instance.start && end === instance.typeEnd) {
+              add(instance.vhdl ? `${type}${instance.parameterized ? " generic map ()" : ""} ${name}` : `${type}${instance.parameterized ? " #()" : ""} ${name} (`, instance, "instance");
+              continue;
+            }
+            for (const connection of [...instance.parameters, ...instance.ports]) {
+              const exact = start === connection.start && end === connection.end;
+              const expression = start >= connection.expressionStart && end <= connection.expressionEnd;
+              const whole = start === connection.connectionStart && end === connection.connectionEnd;
+              if (!exact && !expression && !whole) continue;
+              const part = connection.implicit ? "." + compact(connection.start, connection.end) : compact(connection.connectionStart, connection.connectionEnd);
+              if (!part) continue;
+              const label = connection.kind === "parameter" ? connection.vhdl ? `${type} generic map (${part}) ${name}` : `${type} #(${part}) ${name}` : `${type} ${name} (${part})`;
+              add(label, connection, connection.kind);
+            }
           }
         }
         if (!result.length) {
-          for (const mod of file.modules) for (const symbol of mod.symbols) {
-            if (symbol.start === start && symbol.end === end && ["port", "parameter", "signal"].includes(symbol.kind)) {
-              result.push({
-                label: `${mod.name} \xB7 ${symbol.direction || symbol.kind} ${compact(start, end)}`,
-                path: file.path,
-                start,
-                end,
-                kind: symbol.kind,
-                parentModule: mod.name
-              });
+          for (const unit of units) {
+            const ownerName = (unit._linkedEntity || unit).name;
+            const localSymbols = file.vhdl ? unit._ownSymbols || unit.symbols : unit.symbols;
+            for (const symbol of localSymbols) {
+              if (symbol.start === start && symbol.end === end && ["port", "parameter", "constant", "signal"].includes(symbol.kind)) {
+                result.push({
+                  label: `${ownerName} \xB7 ${symbol.direction || symbol.kind} ${compact(start, end)}`,
+                  path: file.path,
+                  start,
+                  end,
+                  kind: symbol.kind,
+                  parentModule: ownerName
+                });
+              }
             }
           }
         }
@@ -2459,13 +4474,17 @@ var require_indexer = __commonJS({
         const file = this._files.get(fileKey(filePath));
         if (!file || !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > file.text.length) return void 0;
         let result;
-        for (const mod of file.modules) for (const instance of mod.instances) for (const port of instance.ports) {
-          if (port.implicit || !Number.isInteger(port.connectionStart) || !Number.isInteger(port.connectionEnd)) continue;
-          const expression = start >= port.expressionStart && end <= port.expressionEnd;
-          const formal = start === port.start && end === port.end;
-          if (!expression && !formal || /[\r\n]/.test(file.text.slice(port.connectionStart, port.connectionEnd))) continue;
-          if (result) return void 0;
-          result = { path: file.path, start: port.connectionStart, end: port.connectionEnd };
+        const units = file.vhdl ? [...file.modules, ...file.architectures] : file.modules;
+        for (const unit of units) {
+          const localInstances = file.vhdl ? unit._ownInstances || unit.instances : unit.instances;
+          for (const instance of localInstances) for (const port of instance.ports) {
+            if (port.implicit || !Number.isInteger(port.connectionStart) || !Number.isInteger(port.connectionEnd)) continue;
+            const expression = start >= port.expressionStart && end <= port.expressionEnd;
+            const formal = start === port.start && end === port.end;
+            if (!expression && !formal || /[\r\n]/.test(file.text.slice(port.connectionStart, port.connectionEnd))) continue;
+            if (result) return void 0;
+            result = { path: file.path, start: port.connectionStart, end: port.connectionEnd };
+          }
         }
         return result;
       }
@@ -2475,6 +4494,7 @@ var require_indexer = __commonJS({
         let tokenIndex = tokenAt(file.tokens, offset);
         if (tokenIndex > 0 && file.tokens[tokenIndex].start === offset && file.tokens[tokenIndex].kind === "punctuation" && file.tokens[tokenIndex - 1].end === offset && file.tokens[tokenIndex - 1].kind === "identifier") tokenIndex--;
         if (tokenIndex < 0 || file.tokens[tokenIndex].kind !== "identifier") return void 0;
+        if (file.vhdl) return this._vhdlLocalSignal(file, tokenIndex);
         const token = file.tokens[tokenIndex];
         const mod = file.modules.find((item) => token.start >= item.bodyStart && token.end <= item.bodyEnd);
         if (!mod) return void 0;
@@ -2501,6 +4521,66 @@ var require_indexer = __commonJS({
           certain: !mod.conditional && !declaration.conditional && !hasMacro && !uncertain(token, tokenIndex)
         };
       }
+      _vhdlLocalSignal(file, tokenIndex) {
+        const token = file.tokens[tokenIndex];
+        if (file.tokens[tokenIndex - 1]?.value === "'" || file.tokens[tokenIndex - 1]?.value === ".") return void 0;
+        const units = [...file.modules, ...file.architectures];
+        const unit = units.find((item) => unitContains(item, token.start, token.end));
+        if (!unit || unit.tokenScopes.get(tokenIndex)?.kind === "component") return void 0;
+        const owner = unit._linkedEntity || unit;
+        const memberUnits = owner._linkedArchs?.length ? [owner, ...owner._linkedArchs] : [owner];
+        const explicitByFile = /* @__PURE__ */ new Map();
+        for (const u of memberUnits) {
+          const fKey = fileKey(u.path);
+          if (!explicitByFile.has(fKey)) explicitByFile.set(fKey, /* @__PURE__ */ new Set());
+          const set = explicitByFile.get(fKey);
+          for (const inst of u._ownInstances || u.instances) {
+            for (const conn of [...inst.ports, ...inst.parameters]) {
+              if (!conn.implicit) set.add(conn.start);
+            }
+          }
+        }
+        if (explicitByFile.get(fileKey(file.path))?.has(token.start)) return void 0;
+        const localTargets = (candFilePath, start) => unique(this.definitions(candFilePath, start).filter((target) => ["port", "signal"].includes(target.kind) && memberUnits.some((u) => fileKey(u.path) === fileKey(target.path) && unitContains(u, target.start, target.end))));
+        const targets = localTargets(file.path, token.start);
+        if (targets.length !== 1) return void 0;
+        const declaration = targets[0];
+        const declarationKey = key(declaration);
+        const declSymKey = vhdlSymbolKey(declaration);
+        const uncertainIn = (u, idx) => !!u.tokenScopes.get(idx)?.generated;
+        const references = [];
+        for (const u of memberUnits) {
+          const uFile = u.file;
+          const uKey = fileKey(uFile.path);
+          const explicitSet = explicitByFile.get(uKey);
+          for (let index = 0; index < uFile.tokens.length; index++) {
+            const candidate = uFile.tokens[index];
+            if (candidate.kind !== "identifier" || vhdlSymbolKey(candidate) !== declSymKey) continue;
+            if (!unitContains(u, candidate.start, candidate.end)) continue;
+            if (uFile.tokens[index - 1]?.value === "'" || uFile.tokens[index - 1]?.value === ".") continue;
+            if (uKey === fileKey(declaration.path) && candidate.start === declaration.start) continue;
+            if (explicitSet?.has(candidate.start)) continue;
+            const resolved = localTargets(uFile.path, candidate.start);
+            if (resolved.length === 1 && key(resolved[0]) === declarationKey) {
+              references.push(location(uFile.path, candidate, "reference"));
+            }
+          }
+        }
+        const rangeUnit = memberUnits.find((u) => fileKey(u.path) === fileKey(declaration.path) && unitContains(u, declaration.start, declaration.end));
+        return {
+          declaration,
+          module: {
+            name: owner.name,
+            path: rangeUnit.path,
+            start: rangeUnit.start,
+            end: rangeUnit.end,
+            bodyStart: rangeUnit.bodyStart,
+            bodyEnd: rangeUnit.bodyEnd
+          },
+          references: unique(references),
+          certain: !owner.conditional && !declaration.conditional && !uncertainIn(unit, tokenIndex)
+        };
+      }
       parentConnections(filePath, offset, options = {}) {
         const file = this._files.get(fileKey(filePath));
         if (!file) return void 0;
@@ -2508,7 +4588,7 @@ var require_indexer = __commonJS({
         if (tokenIndex > 0 && file.tokens[tokenIndex].start === offset && file.tokens[tokenIndex].kind === "punctuation" && file.tokens[tokenIndex - 1].end === offset && file.tokens[tokenIndex - 1].kind === "identifier") tokenIndex--;
         if (tokenIndex < 0 || file.tokens[tokenIndex].kind !== "identifier") return void 0;
         const token = file.tokens[tokenIndex];
-        const mod = file.modules.find((item) => token.start >= item.bodyStart && token.end <= item.bodyEnd);
+        const mod = file.modules.find((item) => unitContains(item, token.start, token.end));
         if (!mod) return void 0;
         let declaration;
         if (token.start === mod.start) declaration = location(mod.path, token, "module", { conditional: mod.conditional });
@@ -2524,25 +4604,37 @@ var require_indexer = __commonJS({
         if (!declaration) return void 0;
         const module3 = { name: mod.name, path: mod.path, start: mod.start, end: mod.end, bodyStart: mod.bodyStart, bodyEnd: mod.bodyEnd };
         const connections = [];
-        if ((this._byName.get(mod.name) || []).length !== 1 || mod.conditional || declaration.conditional) return { declaration, module: module3, connections };
+        if (this._matchingModules(mod.name, !!mod.vhdl).length !== 1 || mod.conditional || declaration.conditional) return { declaration, module: module3, connections };
         for (const parent of this._modules) {
           if (parent.conditional) continue;
-          const parentTokens = parent.file.tokens.filter((item) => item.start >= parent.bodyStart && item.end <= parent.bodyEnd);
-          if (parentTokens.some((item) => item.kind === "macro")) continue;
-          const conditionalRanges = conditionalSourceRanges(parent);
-          for (const instance of parent.instances) {
-            if (instance.type !== mod.name || instance.conditional) continue;
-            if (conditionalRanges.some(([start, end]) => instance.start >= start && instance.bodyEnd <= end)) continue;
+          let conditionalRanges = [];
+          if (!parent.vhdl) {
+            const parentTokens = parent.file.tokens.filter((item) => item.start >= parent.bodyStart && item.end <= parent.bodyEnd);
+            if (parentTokens.some((item) => item.kind === "macro")) continue;
+            conditionalRanges = conditionalSourceRanges(parent);
+          }
+          const ci = !!(parent.vhdl || mod.vhdl);
+          const instances = parent.instances.flatMap((inst) => [inst, ...(inst.variants || []).map((v) => ({ ...inst, ...v }))]);
+          for (const instance of instances) {
+            const sourceGenerate = instance.vhdl && options.includeVhdlGenerate;
+            if ((ci ? instance.type.toLowerCase() !== mod.name.toLowerCase() : instance.type !== mod.name) || instance.conditional && !sourceGenerate) continue;
+            if (!parent.vhdl && conditionalRanges.some(([start, end]) => instance.start >= start && instance.bodyEnd <= end)) continue;
+            const instPath = instance.path || parent.path;
+            const instFile = this._files.get(fileKey(instPath)) || parent.file;
             const extras = { parentModule: parent.name, instance: instance.name, type: instance.type };
             if (declaration.kind === "module") {
-              connections.push(location(parent.path, { start: instance.start, end: instance.end, value: instance.name }, "instance", extras));
+              connections.push(location(instPath, { start: instance.start, end: instance.end, value: instance.name }, "instance", extras));
             } else {
-              const ports = instance.ports.filter((port) => port.name === declaration.name && !port.conditional);
+              const ports = instance.ports.filter((port) => (ci ? (port.boundName || port.name).toLowerCase() === declaration.name.toLowerCase() : port.name === declaration.name) && (!port.conditional || sourceGenerate));
               if (options.target === "expression") {
-                const expression = ports.length === 1 ? connectionExpression(parent.file.text, { ...ports[0], ...extras }) : void 0;
-                if (expression) connections.push(expression);
+                if (instance.vhdl || ports.length === 1) {
+                  for (const port of ports) {
+                    const expression = connectionExpression(instFile.text, { ...port, ...extras, conditional: port.conditional && !sourceGenerate });
+                    if (expression) connections.push(expression);
+                  }
+                }
               } else if (options.target === "port") {
-                if (ports.length === 1) connections.push({ ...ports[0], ...extras });
+                if (instance.vhdl || ports.length === 1) connections.push(...ports.map((port) => ({ ...port, ...extras })));
               } else connections.push(...ports.map((port) => ({ ...port, ...extras })));
             }
           }
@@ -2554,6 +4646,7 @@ var require_indexer = __commonJS({
         if (!file) return [];
         const tokenIndex = tokenAt(file.tokens, offset);
         if (tokenIndex < 0 || file.tokens[tokenIndex].kind !== "identifier") return [];
+        if (file.vhdl) return this._vhdlDefinitions(file, tokenIndex);
         const token = file.tokens[tokenIndex];
         const mod = file.modules.find((item) => token.start >= item.bodyStart && token.end <= item.bodyEnd);
         if (!mod) return [];
@@ -2563,7 +4656,7 @@ var require_indexer = __commonJS({
           if (token.start === instance.typeStart || token.start === instance.start) return this._moduleLocations(instance.type);
           const connection = [...instance.ports, ...instance.parameters].find((p) => p.start === token.start);
           if (connection) {
-            const targets = this._connectionDefinitions(instance, connection);
+            const targets = this._connectionDefinitions(instance, connection, mod, scope);
             if (connection.implicit && connection.kind === "port") targets.push(...symbolsIn(scope, connection.name));
             return unique(targets);
           }
@@ -2584,7 +4677,189 @@ var require_indexer = __commonJS({
         const instances = instanceIn(scope, token.value);
         return unique(instances.flatMap((instance) => this._moduleLocations(instance.type)));
       }
-      _hierarchical(mod, scope, chain) {
+      _vhdlUsesFor(unit, scope) {
+        const uses = [];
+        for (let s = scope; s; s = s.parent) {
+          if (s._uses?.length) uses.push(...s._uses);
+        }
+        if (unit?._uses?.length) uses.push(...unit._uses);
+        if (unit?._linkedEntity?._uses?.length) uses.push(...unit._linkedEntity._uses);
+        if (unit?._linkedHeader?._uses?.length) uses.push(...unit._linkedHeader._uses);
+        return uses;
+      }
+      _vhdlFindComponents(unit, scope, name, escaped = false) {
+        const targetKey = escaped ? `\\${name}\\` : name.toLowerCase();
+        for (let s = scope; s; s = s.parent) {
+          const local = (s._components || []).filter((c) => c.lowerName === targetKey);
+          if (local.length) return local;
+        }
+        const uses = this._vhdlUsesFor(unit, scope);
+        const results = [];
+        for (const u of uses) {
+          if (!u.all && u.itemLower !== targetKey) continue;
+          for (const pkg of this._packagesByLower.get(u.pkgLower) || []) {
+            results.push(...(pkg._components || []).filter((c) => c.lowerName === targetKey));
+          }
+        }
+        return results;
+      }
+      _vhdlPackageLocations(pkgLower) {
+        return (this._packagesByLower.get(pkgLower) || []).map((pkg) => location(pkg.path, { start: pkg.start, end: pkg.end, value: pkg.name, ...pkg.escaped ? { escaped: true } : {} }, "package"));
+      }
+      _vhdlResolveUnqualified(unit, scope, token, kinds = void 0) {
+        const targetKey = vhdlSymbolKey(token);
+        const matchesKind = (sym) => !kinds || kinds.includes(sym.kind);
+        const local = vhdlSymbolsIn(scope, token).filter(matchesKind);
+        if (local.length) return local;
+        const uses = this._vhdlUsesFor(unit, scope);
+        const explicit = [];
+        for (const u of uses) {
+          if (u.all || u.itemLower !== targetKey) continue;
+          for (const pkg of this._packagesByLower.get(u.pkgLower) || []) {
+            explicit.push(...pkg.scopes[0].symbols.filter((sym) => vhdlSymbolKey(sym) === targetKey && matchesKind(sym)));
+          }
+        }
+        if (explicit.length) return explicit;
+        const wildcard = [];
+        for (const u of uses) {
+          if (!u.all) continue;
+          for (const pkg of this._packagesByLower.get(u.pkgLower) || []) {
+            wildcard.push(...pkg.scopes[0].symbols.filter((sym) => vhdlSymbolKey(sym) === targetKey && matchesKind(sym)));
+          }
+        }
+        return wildcard;
+      }
+      _vhdlRecordFields(symbol) {
+        const seen = /* @__PURE__ */ new Set();
+        while (symbol && !seen.has(symbol)) {
+          seen.add(symbol);
+          const owner = this._files.get(fileKey(symbol.path))?.units?.find((u) => unitContains(u, symbol.start, symbol.end));
+          const fields = owner?._recordFields.get(symbol.start);
+          if (fields) return fields;
+          const mark = owner?._symbolTypes.get(symbol.start);
+          if (!mark) return;
+          const types = mark.pkgKey ? (this._packagesByLower.get(mark.pkgKey) || []).flatMap((pkg) => pkg.scopes[0].symbols.filter((s) => ["type", "subtype"].includes(s.kind) && vhdlSymbolKey(s) === vhdlSymbolKey(mark.token))) : this._vhdlResolveUnqualified(owner, owner.scopes[symbol.scopeId], mark.token, ["type", "subtype"]);
+          const matches = unique(types);
+          symbol = matches.length === 1 ? matches[0] : void 0;
+        }
+      }
+      _vhdlDefinitions(file, tokenIndex) {
+        const token = file.tokens[tokenIndex];
+        for (const u of file.uses || []) {
+          if (u.pkgToken && token.start === u.pkgToken.start) {
+            return unique(this._vhdlPackageLocations(u.pkgLower));
+          }
+          if (u.itemToken && token.start === u.itemToken.start) {
+            if (u.all) return [];
+            const targets = [];
+            for (const pkg of this._packagesByLower.get(u.pkgLower) || []) {
+              targets.push(...pkg.scopes[0].symbols.filter((sym) => vhdlSymbolKey(sym) === u.itemLower));
+            }
+            return unique(targets);
+          }
+        }
+        const unit = file.units.find((item) => unitContains(item, token.start, token.end));
+        if (!unit) return [];
+        if (unit.kind === "package") {
+          if (token.start === unit.start || unit._entityRefTokens?.has(token.start)) {
+            const locs = this._vhdlPackageLocations(unit.lowerName);
+            return locs.length ? unique(locs) : [location(unit.path, { start: unit.start, end: unit.end, value: unit.name }, "package")];
+          }
+        } else if (!unit.isStandaloneArch && token.start === unit.start) {
+          return this._moduleLocations(unit.name, true).filter((loc) => fileKey(loc.path) === fileKey(file.path) && loc.start === token.start);
+        } else if (unit._entityRefTokens?.has(token.start)) {
+          const entName = unit.entityName || unit.name;
+          return unique(this._moduleLocations(entName, true));
+        }
+        if (unit._localRefTargets?.has(token.start)) {
+          return [unit._localRefTargets.get(token.start)];
+        }
+        const scope = unit.tokenScopes.get(tokenIndex) || unit.scopes[0];
+        if (file.tokens[tokenIndex - 1]?.value === "'") {
+          return unique(this._vhdlResolveUnqualified(unit, scope, token, ["attribute"]));
+        }
+        const hit = unit._instanceTokens.get(token.start);
+        if (hit) {
+          const { inst, conn } = hit;
+          if (conn) {
+            const variants = (inst.variants || []).flatMap((variant) => {
+              const connections = conn.kind === "parameter" ? variant.parameters : variant.ports;
+              const formal = connections.find((p) => p.start === conn.start);
+              return this._connectionDefinitions({ ...inst, ...variant }, formal, unit, scope);
+            });
+            if (variants.length && !this._matchingModules(inst.type, true).length) return unique(variants);
+            return unique([...variants, ...this._connectionDefinitions(inst, conn, unit, scope)]);
+          }
+          if (token.start === inst.architectureStart) {
+            return this._matchingModules(inst.type, true).flatMap((mod) => mod._linkedArchs || []).filter((a) => a.archKey === inst.architecture).map((a) => a.archSymbol);
+          }
+          const modTargets = [inst, ...inst.variants || []].flatMap((i) => this._moduleLocations(i.type, true));
+          if (modTargets.length) return unique(modTargets);
+          const comps = this._vhdlFindComponents(unit, scope, inst.componentName, inst.typeEscaped);
+          return unique(comps.map((c) => c.symbol).filter(Boolean));
+        }
+        const chainTokens = [token];
+        let cursor = tokenIndex;
+        while (file.tokens[cursor - 1]?.value === ".") {
+          let previous = cursor - 2;
+          while ((file.tokens[previous]?.value === ")" || file.tokens[previous]?.value === "]") && file.pairs.has(previous)) {
+            previous = file.pairs.get(previous) - 1;
+          }
+          if (file.tokens[previous]?.kind !== "identifier") return [];
+          chainTokens.unshift(file.tokens[previous]);
+          cursor = previous;
+        }
+        if (chainTokens.length === 1 && file.tokens[tokenIndex + 1]?.value === ".") {
+          const local = vhdlSymbolsIn(scope, token);
+          if (local.length) return local;
+          const pkgLocs = this._vhdlPackageLocations(vhdlSymbolKey(token));
+          if (pkgLocs.length) return unique(pkgLocs);
+        }
+        if (chainTokens.length > 1) {
+          const baseSyms = this._vhdlResolveUnqualified(unit, scope, chainTokens[0]);
+          if (baseSyms.length) {
+            let fields = baseSyms;
+            for (const field of chainTokens.slice(1)) {
+              fields = fields.flatMap((s) => (this._vhdlRecordFields(s) || []).filter((f) => vhdlSymbolKey(f) === vhdlSymbolKey(field)));
+            }
+            return unique(fields);
+          }
+          if (chainTokens.length === 2 && file.tokens[tokenIndex + 1]?.value === ".") {
+            const pkgLocs = this._vhdlPackageLocations(vhdlSymbolKey(token));
+            if (pkgLocs.length) return unique(pkgLocs);
+          }
+          const pkgCandidate = chainTokens.length === 2 ? chainTokens[0] : chainTokens.length === 3 ? chainTokens[1] : void 0;
+          if (pkgCandidate) {
+            const pkgs = this._packagesByLower.get(vhdlSymbolKey(pkgCandidate)) || [];
+            if (pkgs.length) {
+              const itemTok = chainTokens.at(-1);
+              if (!itemTok.escaped && itemTok.lower === "all") return [];
+              const itemKey = vhdlSymbolKey(itemTok);
+              const pkgItems = pkgs.flatMap((pkg) => pkg.scopes[0].symbols.filter((sym) => vhdlSymbolKey(sym) === itemKey));
+              if (pkgItems.length) return unique(pkgItems);
+              const pkgComps = pkgs.flatMap((pkg) => (pkg._components || []).filter((c) => c.lowerName === itemKey).map((c) => c.symbol).filter(Boolean));
+              if (pkgComps.length) return unique(pkgComps);
+            }
+          }
+          const ownerMod = unit._linkedEntity || unit;
+          return unique(this._hierarchical(ownerMod, scope, chainTokens.map((t) => t.value), true));
+        }
+        const self = scope.symbols.find((s) => s.path === file.path && s.start === token.start);
+        if (self) return [self];
+        const symbols = this._vhdlResolveUnqualified(unit, scope, token);
+        if (symbols.length) return unique(symbols);
+        const instances = vhdlInstanceIn(scope, token);
+        if (instances.length) {
+          return unique(instances.flatMap((inst) => {
+            const mods = this._moduleLocations(inst.type, true);
+            if (mods.length) return mods;
+            return this._vhdlFindComponents(unit, scope, inst.type, !!inst.typeEscaped).map((c) => c.symbol).filter(Boolean);
+          }));
+        }
+        return [];
+      }
+      _hierarchical(mod, scope, chain, fromVhdl = false) {
+        const sameName = (a, b, ci) => ci ? String(a || "").toLowerCase() === String(b || "").toLowerCase() : a === b;
         let contexts = [{ mod, scope }];
         for (let i = 0; i < chain.length; i++) {
           const name = chain[i];
@@ -2592,22 +4867,30 @@ var require_indexer = __commonJS({
           const next = [];
           const locations = [];
           for (const context of contexts) {
-            if (i === 0 && name === context.mod.name) {
+            const ci = !!(fromVhdl || context.mod.vhdl);
+            if (i === 0 && sameName(name, context.mod.name, ci)) {
               next.push({ mod: context.mod, scope: context.mod.scopes[0] });
               continue;
             }
-            const instances = i === 0 ? instanceIn(context.scope, name) : context.scope.instances.filter((instance) => instance.name === name);
+            const archScopes = context.scope === context.mod.scopes[0] && context.mod.vhdl ? [
+              ...context.scope.children.filter((c) => c.kind === "architecture"),
+              ...(context.mod._linkedArchs || []).flatMap((a) => a.scopes[0].children.filter((c) => c.kind === "architecture"))
+            ] : [];
+            const searchScopes = [context.scope, ...archScopes];
+            const instances = i === 0 ? ci ? vhdlInstanceIn(context.scope, { value: name, lower: name.toLowerCase() }) : instanceIn(context.scope, name) : searchScopes.flatMap((s) => s.instances.filter((instance) => sameName(instance.name, name, ci)));
             for (const instance of instances) {
-              if (final) locations.push(...this._moduleLocations(instance.type));
-              else for (const child of this._byName.get(instance.type) || []) next.push({ mod: child, scope: child.scopes[0] });
+              if (final) locations.push(...this._moduleLocations(instance.type, ci));
+              else for (const child of this._matchingModules(instance.type, ci)) next.push({ mod: child, scope: child.scopes[0] });
             }
-            let scopes = context.scope.children.filter((child) => child.name === name);
-            scopes = scopes.concat(context.scope.children.filter((child) => child.kind === "generate").flatMap((child) => child.children.filter((nested) => nested.name === name)));
+            let scopes = searchScopes.flatMap((s) => s.children.filter((child) => child.kind !== "architecture" && sameName(child.name, name, ci)));
+            scopes = scopes.concat(searchScopes.flatMap((s) => s.children.filter((child) => child.kind === "generate")).flatMap((child) => child.children.filter((nested) => sameName(nested.name, name, ci))));
             if (i === 0) {
-              for (let parent = context.scope.parent; parent && !scopes.length; parent = parent.parent) scopes = parent.children.filter((child) => child.name === name);
+              for (let parent = context.scope.parent; parent && !scopes.length; parent = parent.parent) {
+                scopes = parent.children.filter((child) => child.kind !== "architecture" && sameName(child.name, name, ci));
+              }
             }
             for (const child of scopes) next.push({ mod: context.mod, scope: child });
-            if (final) locations.push(...context.scope.symbols.filter((symbol) => symbol.name === name));
+            if (final) locations.push(...searchScopes.flatMap((s) => s.symbols.filter((symbol) => sameName(symbol.name, name, ci))));
           }
           if (final) return locations;
           contexts = next;
@@ -2644,7 +4927,9 @@ var require_xpr = __commonJS({
     var { XMLParser, XMLValidator } = require_fxp();
     var { readSource } = require_encoding();
     var { HdlIndex } = require_indexer();
-    var HDL_EXTENSIONS = /* @__PURE__ */ new Set([".v", ".sv", ".vh", ".svh"]);
+    var HDL_EXTENSIONS = /* @__PURE__ */ new Set([".v", ".sv", ".vh", ".svh", ".vhd", ".vhdl"]);
+    var isVhdlPath = (file) => /\.(?:vhd|vhdl)$/i.test(String(file || ""));
+    var ipStubType = (file) => isVhdlPath(file) ? "VHDL IP Stub" : "Verilog IP Stub";
     var LATTICE_IP_EXTENSIONS = /* @__PURE__ */ new Set([".ipx", ".sbx", ".lpc"]);
     var LIBERO_IP_EXTENSIONS = /* @__PURE__ */ new Set([".cxf", ".sbx", ".cxz", ".ccz"]);
     var truth = (value) => /^(1|true|yes)$/i.test(String(value));
@@ -2947,7 +5232,7 @@ var require_xpr = __commonJS({
               for (const f of array(pkg && pkg.File)) {
                 const type = String(f.type || "").toLowerCase();
                 const name = String(f.name || "");
-                if (name && (type === "top_level_verilog" || type === "top_level_systemverilog")) {
+                if (name && (type === "top_level_verilog" || type === "top_level_systemverilog" || type === "top_level_vhdl")) {
                   stubs.push(resolveXprPath(name, ipPath));
                 }
               }
@@ -2956,38 +5241,54 @@ var require_xpr = __commonJS({
         } catch (_) {
         }
       }
-      stubs.push(path2.join(dir, `${stem}.v`), path2.join(dir, `${stem}_stub.v`));
-      const netlist = path2.join(dir, `${stem}_sim_netlist.v`);
-      return { stubs: unique(stubs), netlist };
+      stubs.push(
+        path2.join(dir, `${stem}.v`),
+        path2.join(dir, `${stem}_stub.v`),
+        path2.join(dir, `${stem}.vhd`),
+        path2.join(dir, `${stem}_stub.vhd`)
+      );
+      const netlists = [
+        path2.join(dir, `${stem}_sim_netlist.v`),
+        path2.join(dir, `${stem}_sim_netlist.vhd`)
+      ];
+      return { stubs: unique(stubs), netlist: netlists[0], netlists };
     }
     async function inferTopFromSources(sourceFiles, lpf, preferredName) {
       if (!sourceFiles.length) return "";
       const index = new HdlIndex();
-      const portMap = /* @__PURE__ */ new Map();
+      const entries = [];
       for (const file of sourceFiles) {
         try {
           const text = await readSource(file, "auto");
-          index.update(file, text);
+          entries.push([file, text]);
         } catch (_) {
         }
       }
+      if (!entries.length) return "";
+      index.updateBatch(entries);
       const mods = index.modules();
       if (!mods.length) return "";
-      for (const file of index._files.values()) {
-        for (const mod of file.modules) {
-          const ports = new Set((mod.scopes[0]?.symbols || []).filter((s) => s.kind === "port").map((s) => s.name));
-          portMap.set(mod.name, ports);
+      const calledExact = /* @__PURE__ */ new Set();
+      const allCalledLower = /* @__PURE__ */ new Set();
+      const calledLowerFromVhdl = /* @__PURE__ */ new Set();
+      for (const mod of mods) {
+        for (const inst of mod.instances.flatMap((i) => [i, ...i.variants || []])) {
+          if (!inst?.type) continue;
+          calledExact.add(inst.type);
+          allCalledLower.add(inst.type.toLowerCase());
+          if (mod.vhdl) calledLowerFromVhdl.add(inst.type.toLowerCase());
         }
       }
-      const called = new Set(mods.flatMap((m) => m.instances.map((i) => i.type)));
-      const roots = mods.filter((m) => !called.has(m.name));
+      const isCalled = (mod) => mod.vhdl ? allCalledLower.has(mod.name.toLowerCase()) : calledExact.has(mod.name) || calledLowerFromVhdl.has(mod.name.toLowerCase());
+      const roots = mods.filter((m) => !isCalled(m));
       const candidates = roots.length ? roots : mods;
       if (lpf?.ports?.length) {
         let best = null;
         let bestScore = 0;
         for (const mod of candidates) {
-          const declared = portMap.get(mod.name) || /* @__PURE__ */ new Set();
-          const score = lpf.ports.filter((p) => declared.has(p)).length;
+          const declared = new Set(mod.symbols.filter((s) => s.scopeId === 0 && s.kind === "port").map((s) => s.name));
+          const declaredLower = mod.vhdl ? new Set([...declared].map((p) => p.toLowerCase())) : null;
+          const score = lpf.ports.filter((p) => mod.vhdl ? declaredLower.has(p.toLowerCase()) : declared.has(p)).length;
           if (score > bestScore) {
             bestScore = score;
             best = mod;
@@ -3068,10 +5369,10 @@ var require_xpr = __commonJS({
           const srcOpts = latticeOptions(src.Options);
           const enabled = ![src.excluded, ...srcOpts.get("excluded") || [], ...srcOpts.get("isdisabled") || [], ...srcOpts.get("autodisabled") || []].filter(Boolean).some(truth) && ![src.enabled, ...srcOpts.get("enabled") || [], ...srcOpts.get("isenabled") || []].filter(Boolean).some(falsehood);
           if (enabled && !sourceTop) {
-            sourceTop = first(srcOpts, "top_module") || first(srcOpts, "top") || String(src.top_module || "");
+            sourceTop = first(srcOpts, "top_module") || first(srcOpts, "top") || first(srcOpts, "top_entity") || String(src.top_module || src.top_entity || "");
           }
         }
-        const top2 = first(props, "top") || first(props, "topmodule") || first(props, "top_module") || sourceTop || first(props, "def_top");
+        const top2 = first(props, "top") || first(props, "topmodule") || first(props, "top_module") || first(props, "top_entity") || sourceTop || first(props, "def_top");
         return {
           name: String(node.title || node.name || ""),
           type: "DesignSrcs",
@@ -3182,7 +5483,7 @@ var require_xpr = __commonJS({
             }
             if (!exists) continue;
             if (!known.has(key(candidate))) {
-              files.push({ ...file, path: candidate, rawPath: candidate, type: "Verilog IP Stub", exists: true, existence: "exists", generated: true, origin: file.path });
+              files.push({ ...file, path: candidate, rawPath: candidate, type: ipStubType(candidate), exists: true, existence: "exists", generated: true, origin: file.path });
               known.add(key(candidate));
             }
             break;
@@ -3210,11 +5511,23 @@ var require_xpr = __commonJS({
           artifactPaths: []
         };
         if (file.path) {
-          const { stubs, netlist } = await candidateLatticeIpFiles(file.path);
+          const { stubs, netlist, netlists } = await candidateLatticeIpFiles(file.path);
           reference.netlistPath = netlist;
-          reference.artifactPaths = unique([...stubs, netlist]);
+          reference.artifactPaths = unique([...stubs, ...netlists]);
           try {
-            reference.netlistExistence = await isFile(reference.netlistPath) ? "exists" : "missing";
+            let foundNetlist = null;
+            for (const candidateNetlistPath of netlists) {
+              if (await isFile(candidateNetlistPath)) {
+                foundNetlist = candidateNetlistPath;
+                break;
+              }
+            }
+            if (foundNetlist) {
+              reference.netlistPath = foundNetlist;
+              reference.netlistExistence = "exists";
+            } else {
+              reference.netlistExistence = "missing";
+            }
           } catch (error) {
             warnings.push(`\u65E0\u6CD5\u68C0\u67E5 IP \u4EFF\u771F\u7F51\u8868\u5019\u9009\u8DEF\u5F84 ${reference.netlistPath}\uFF1A${error.message}`);
           }
@@ -3371,7 +5684,7 @@ var require_xpr = __commonJS({
             if (!skipDirs.test(entry.name)) await walk(fullPath, depth + 1);
           } else if (entry.isFile()) {
             const ext = path2.extname(entry.name).toLowerCase();
-            if (HDL_EXTENSIONS.has(ext) || ext === ".vhd" || ext === ".vhdl" || ext === ".sdc") {
+            if (HDL_EXTENSIONS.has(ext) || ext === ".sdc") {
               discovered.push(fullPath);
             }
           }
@@ -3520,9 +5833,11 @@ var require_xpr = __commonJS({
       const name = path2.basename(xci, path2.extname(xci));
       const candidates = [];
       if (relative && relative !== ".." && !relative.startsWith(`..${path2.sep}`) && !path2.isAbsolute(relative)) {
-        candidates.push(path2.join(root, `${stem}.gen`, path2.dirname(relative), `${name}_stub.v`));
+        const genDir = path2.join(root, `${stem}.gen`, path2.dirname(relative));
+        candidates.push(path2.join(genDir, `${name}_stub.v`), path2.join(genDir, `${name}_stub.vhd`));
       }
-      candidates.push(path2.join(path2.dirname(xci), `${name}_stub.v`));
+      const xciDir = path2.dirname(xci);
+      candidates.push(path2.join(xciDir, `${name}_stub.v`), path2.join(xciDir, `${name}_stub.vhd`));
       return unique(candidates);
     }
     function candidateNetlist(xci, xpr, designFileset) {
@@ -3970,13 +6285,13 @@ var require_xpr = __commonJS({
             const comp = parser.parse(xml).Component;
             for (const fset of array(comp?.fileSets?.fileSet)) {
               const fsetId = String(fset?.fileSetId || "").toUpperCase();
-              if (fsetId && !fsetId.includes("HDL")) continue;
+              if (fsetId && !fsetId.includes("HDL") && !fsetId.includes("VERILOG")) continue;
               for (const f of array(fset?.file)) {
                 const name = String(f?.name || "").trim();
                 const ftype = String(f?.fileType || "").toLowerCase();
                 if (!name) continue;
                 const ext = path2.extname(name).toLowerCase();
-                if (HDL_EXTENSIONS.has(ext) || /verilog/i.test(ftype)) {
+                if (HDL_EXTENSIONS.has(ext) || /verilog|vhdl/i.test(ftype)) {
                   stubs.push(path2.resolve(dir, name.replace(/\\/g, "/")));
                 }
               }
@@ -3985,9 +6300,17 @@ var require_xpr = __commonJS({
         } catch (_) {
         }
       }
-      stubs.push(path2.join(dir, `${stem}.v`), path2.join(dir, `${stem}.sv`));
-      const netlist = path2.join(dir, `${stem}_sim_netlist.v`);
-      return { stubs: unique(stubs), netlist };
+      stubs.push(
+        path2.join(dir, `${stem}.v`),
+        path2.join(dir, `${stem}.sv`),
+        path2.join(dir, `${stem}.vhd`),
+        path2.join(dir, `${stem}.vhdl`)
+      );
+      const netlists = [
+        path2.join(dir, `${stem}_sim_netlist.v`),
+        path2.join(dir, `${stem}_sim_netlist.vhd`)
+      ];
+      return { stubs: unique(stubs), netlist: netlists[0], netlists };
     }
     async function readSynplifyOptions(synPrjPaths, prjxPath, recordedProjectLocation) {
       const result = { part: "", top: "", includeDirs: [], defines: [] };
@@ -4012,7 +6335,7 @@ var require_xpr = __commonJS({
             const opt = words[1];
             const val = words[2] === "-set" ? words[3] : words[2];
             if (opt === "-part" && val && !result.part) result.part = val;
-            else if (opt === "-top_module" && val && !result.top) result.top = val.replace(/::.*$/, "");
+            else if (opt === "-top_module" && val && !result.top) result.top = val.replace(/::.*$/, "").split(".").at(-1);
             else if (opt === "-include_path" && val) {
               for (const part of val.split(/[;]+/).map((s) => s.trim()).filter(Boolean)) {
                 try {
@@ -4042,7 +6365,8 @@ var require_xpr = __commonJS({
       if (fileKind === "sdc") return "SDC";
       if (fileKind === "fdc") return "FDC";
       if (fileKind === "ndc") return "NDC";
-      if (["hdl", "tb_hdl", "stimulus", "sim_hdl"].includes(fileKind)) return "Verilog";
+      if (fileKind === "vhdl") return "VHDL";
+      if (["hdl", "tb_hdl", "stimulus", "sim_hdl", "verilog", "systemverilog"].includes(fileKind)) return "Verilog";
       return fileKind || "File";
     }
     async function loadLiberoProject(prjxPath, options = {}) {
@@ -4121,7 +6445,7 @@ var require_xpr = __commonJS({
           continue;
         }
         const ext = path2.extname(entry.rawPath).toLowerCase();
-        const relevant = entry.fileKind ? designKinds.has(entry.fileKind) : HDL_EXTENSIONS.has(ext) || [".vhd", ".vhdl", ".pdc", ".sdc", ".fdc", ".ndc", ".gcf", ".cxf", ".sbx"].includes(ext);
+        const relevant = entry.fileKind ? designKinds.has(entry.fileKind) : HDL_EXTENSIONS.has(ext) || [".pdc", ".sdc", ".fdc", ".ndc", ".gcf", ".cxf", ".sbx"].includes(ext);
         if (!relevant) continue;
         rawEntries.push(entry);
       }
@@ -4173,7 +6497,7 @@ var require_xpr = __commonJS({
           path: resolved,
           rawPath: entry.rawPath,
           fileset: main2.name,
-          type: isGeneratedStub ? "Verilog IP Stub" : liberoFileType(entry.rawPath, entry.fileKind),
+          type: isGeneratedStub ? ipStubType(entry.rawPath) : liberoFileType(entry.rawPath, entry.fileKind),
           exists: false,
           existence: "unknown",
           enabled,
@@ -4215,7 +6539,7 @@ var require_xpr = __commonJS({
             }
             if (!exists) continue;
             if (!known.has(key(candidate))) {
-              files.push({ ...file, path: candidate, rawPath: candidate, type: "Verilog IP Stub", exists: true, existence: "exists", generated: true, origin: file.path });
+              files.push({ ...file, path: candidate, rawPath: candidate, type: ipStubType(candidate), exists: true, existence: "exists", generated: true, origin: file.path });
               known.add(key(candidate));
             }
             break;
@@ -4243,12 +6567,24 @@ var require_xpr = __commonJS({
           artifactPaths: []
         };
         if (file.path) {
-          const { stubs, netlist } = await candidateLiberoIpFiles(file.path);
+          const { stubs, netlist, netlists } = await candidateLiberoIpFiles(file.path);
           const childStubs = files.filter((f) => f.generated && f.origin && f.path && key(f.origin) === key(file.path)).map((f) => f.path);
           reference.netlistPath = netlist;
-          reference.artifactPaths = unique([...childStubs, ...stubs, netlist]);
+          reference.artifactPaths = unique([...childStubs, ...stubs, ...netlists]);
           try {
-            reference.netlistExistence = await isFile(reference.netlistPath) ? "exists" : "missing";
+            let foundNetlist = null;
+            for (const candidateNetlistPath of netlists) {
+              if (await isFile(candidateNetlistPath)) {
+                foundNetlist = candidateNetlistPath;
+                break;
+              }
+            }
+            if (foundNetlist) {
+              reference.netlistPath = foundNetlist;
+              reference.netlistExistence = "exists";
+            } else {
+              reference.netlistExistence = "missing";
+            }
           } catch (error) {
             warnings.push(`\u65E0\u6CD5\u68C0\u67E5 IP \u4EFF\u771F\u7F51\u8868\u5019\u9009\u8DEF\u5F84 ${reference.netlistPath}\uFF1A${error.message}`);
           }
@@ -4451,7 +6787,7 @@ var require_xpr = __commonJS({
             }
             if (!exists) continue;
             if (!known.has(key(candidate))) {
-              files.push({ ...file, path: candidate, rawPath: candidate, type: "Verilog IP Stub", exists: true, generated: true, origin: file.path });
+              files.push({ ...file, path: candidate, rawPath: candidate, type: ipStubType(candidate), exists: true, generated: true, origin: file.path });
               known.add(key(candidate));
             }
             break;
@@ -4481,15 +6817,30 @@ var require_xpr = __commonJS({
         };
         if (file.path) {
           const name = path2.basename(file.path, path2.extname(file.path));
-          reference.netlistPath = candidateNetlist(file.path, projectPath, designFileset);
+          const netlistV = candidateNetlist(file.path, projectPath, designFileset);
+          const netlistDir = path2.dirname(netlistV);
+          const netlistVhd = path2.join(netlistDir, `${name}_sim_netlist.vhd`);
+          const xciDir = path2.dirname(file.path);
+          reference.netlistPath = netlistV;
           reference.artifactPaths = unique([
             ...candidateStubs(file.path, projectPath),
-            path2.join(path2.dirname(reference.netlistPath), `${name}_stub.v`),
-            reference.netlistPath,
-            path2.join(path2.dirname(file.path), `${name}_sim_netlist.v`)
+            path2.join(netlistDir, `${name}_stub.v`),
+            path2.join(netlistDir, `${name}_stub.vhd`),
+            netlistV,
+            netlistVhd,
+            path2.join(xciDir, `${name}_sim_netlist.v`),
+            path2.join(xciDir, `${name}_sim_netlist.vhd`)
           ]);
           try {
-            reference.netlistExistence = await isFile(reference.netlistPath) ? "exists" : "missing";
+            if (await isFile(netlistV)) {
+              reference.netlistPath = netlistV;
+              reference.netlistExistence = "exists";
+            } else if (await isFile(netlistVhd)) {
+              reference.netlistPath = netlistVhd;
+              reference.netlistExistence = "exists";
+            } else {
+              reference.netlistExistence = "missing";
+            }
           } catch (error) {
             warnings.push(`\u65E0\u6CD5\u68C0\u67E5 IP \u4EFF\u771F\u7F51\u8868\u5019\u9009\u8DEF\u5F84 ${reference.netlistPath}\uFF1A${error.message}`);
           }
@@ -4579,7 +6930,7 @@ var require_xpr = __commonJS({
         `// Exported at (ISO 8601 with timezone): ${comment(options.exportedAt || (/* @__PURE__ */ new Date()).toISOString())}`,
         `// Selected filesets: ${comment(project.selectedFilesets?.join(", "))}`,
         `// Top: ${comment(options.top || project.top)}`,
-        `// Scope: enabled, selected, existing Verilog/SystemVerilog sources and headers; simulation indexing ${project.includeSimulation ? "included" : "excluded"}.`,
+        `// Scope: enabled, selected, existing Verilog/SystemVerilog/VHDL sources and headers; simulation indexing ${project.includeSimulation ? "included" : "excluded"}.`,
         "// IP stubs and matching simulation netlists are excluded from active paths; XCI/netlist references below are comments only.",
         "// Candidate netlist paths are inferred from XPR layout; existence does not establish generation, usage or compile order.",
         `// Counts: active source paths ${sources.length}; XCI references ${references.length}.`,

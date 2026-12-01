@@ -1,6 +1,11 @@
 'use strict';
 
 const path = require('node:path');
+const { parseVhdlFile, vhdlConnectionExpression, matchingBinding, symbolKey: vhdlSymbolKey } = require('./vhdl-indexer');
+
+function isVhdlPath(filePath) {
+  return /\.(?:vhd|vhdl)$/i.test(filePath);
+}
 
 function fileKey(filePath) {
   // URI.fsPath and XPR paths can differ in slash direction and drive casing.
@@ -278,6 +283,7 @@ function namedConnections(mod, start, end, kind) {
  * safe expression target. An implicit .port uses the port token itself.
  */
 function connectionExpression(text, port) {
+  if (port?.vhdl) return vhdlConnectionExpression(text, port);
   if (typeof text !== 'string' || !port || port.conditional) return undefined;
   if (port.implicit) {
     if (!Number.isInteger(port.start) || !Number.isInteger(port.end) || port.start < 0 || port.end <= port.start || port.end > text.length) return undefined;
@@ -318,6 +324,8 @@ function parseInstances(mod, scope, start, limit) {
     const end = pairs.get(i + 1);
     parameters = namedConnections(mod, i + 2, end, 'parameter'); i = end + 1;
   }
+  let enclosingBlock = scope;
+  while (enclosingBlock && enclosingBlock.kind !== 'block') enclosingBlock = enclosingBlock.parent;
   const instances = [];
   do {
     const name = tokens[i];
@@ -330,6 +338,7 @@ function parseInstances(mod, scope, start, limit) {
     instances.push({ ...location(mod.path, name, 'instance'), type: type.value, typeStart: type.start, typeEnd: type.end,
       conditionalContext: type.conditionalContext,
       parameterized: tokens[start + 1]?.value === '#',
+      enclosingBlockStart: enclosingBlock?.start,
       scopeId: scope.id, conditional: !!type.conditional || scope.generated, ports: namedConnections(mod, i + 1, end, 'port'), parameters,
       bodyStart: type.start, bodyEnd: tokens[end].end });
     i = end + 1;
@@ -413,6 +422,7 @@ function sourceItemEnd(tokens, pairs, start, limit) {
 }
 
 function conditionalSourceRanges(mod) {
+  if (mod.vhdl) return mod.scopes.filter(s => s.kind === 'generate').map(s => [s.start, s.end]);
   const { tokens, pairs } = mod.file;
   const ranges = [];
   for (let i = 0; i < tokens.length; i++) {
@@ -425,6 +435,7 @@ function conditionalSourceRanges(mod) {
 }
 
 function localConditionalRanges(mod) {
+  if (mod.vhdl) return mod.scopes.filter(s => s.kind === 'generate').map(s => [s.start, s.end]);
   const { tokens, pairs } = mod.file;
   const procedural = [];
   for (let i = 0; i < tokens.length; i++) {
@@ -454,52 +465,252 @@ function localConditionalRanges(mod) {
   });
 }
 
+function vhdlSymbolsIn(scope, token) {
+  const target = vhdlSymbolKey(token);
+  for (let current = scope; current; current = current.parent) {
+    const matches = current.symbols.filter(s => vhdlSymbolKey(s) === target);
+    if (matches.length) return matches;
+  }
+  return [];
+}
+
+function vhdlInstanceIn(scope, token) {
+  const target = vhdlSymbolKey(token);
+  for (let current = scope; current; current = current.parent) {
+    const matches = current.instances.filter(s => vhdlSymbolKey(s) === target);
+    if (matches.length) return matches;
+  }
+  return [];
+}
+
+function unitContains(unit, from, to = from) {
+  return from >= unit.bodyStart && to <= unit.bodyEnd;
+}
+
+function unitOverlaps(unit, from, to) {
+  return unit.bodyStart < to && unit.bodyEnd > from;
+}
+
+function parseAnyFile(filePath, text) {
+  return isVhdlPath(filePath) ? parseVhdlFile(filePath, text) : parseFile(filePath, text);
+}
+
 class HdlIndex {
-  constructor() { this._files = new Map(); this._modules = []; this._byName = new Map(); }
-  _publicModule({ file, scopes, tokenScopes, excluded, portAliases, ...mod }) { return { ...mod }; }
+  constructor() {
+    this._files = new Map();
+    this._modules = [];
+    this._byName = new Map();
+    this._byLowerName = new Map();
+    this._packagesByLower = new Map();
+  }
+  _publicModule({
+    file, scopes, tokenScopes, excluded, portAliases,
+    lowerName, entityLowerName, entityName, archName, archSymbol, archKey, isStandaloneArch, isBody,
+    _conditionalRanges, _instanceTokens, _uses, _components, _symbolTypes, _recordFields, _entityRefTokens, _localRefTargets,
+    _ownInstances, _ownSymbols, _ownWarnings, _linkedArchs, _linkedEntity, _linkedHeader, _combinedBodyEnd,
+    ...mod
+  }) {
+    // Keep the combined module view for callers. Offset lookup uses individual
+    // design units so a package or unrelated entity between architectures stays independent.
+    return { ...mod, bodyEnd: _combinedBodyEnd ?? mod.bodyEnd };
+  }
   update(filePath, text) {
-    const parsed = parseFile(filePath, text);
+    const parsed = parseAnyFile(filePath, text);
     this._files.set(fileKey(filePath), parsed);
     this._rebuild();
     return parsed.modules.map(mod => this._publicModule(mod));
   }
   updateBatch(entries) {
-    for (const [filePath, text] of entries) this._files.set(fileKey(filePath), parseFile(filePath, text));
+    for (const [filePath, text] of entries) this._files.set(fileKey(filePath), parseAnyFile(filePath, text));
     this._rebuild();
   }
   remove(filePath) { this._files.delete(fileKey(filePath)); this._rebuild(); }
   clear() { this._files.clear(); this._rebuild(); }
   _rebuild() {
-    this._modules = [...this._files.values()].flatMap(file => file.modules);
+    this._packagesByLower = new Map();
+    const vhdlEntitiesByKey = new Map();
+    const configurations = new Map();
+
+    for (const file of this._files.values()) {
+      if (!file.vhdl) continue;
+      for (const cfg of file.configurations) configurations.set(cfg.name, cfg);
+      for (const mod of file.modules) {
+        mod.instances = [...mod._ownInstances];
+        mod.symbols = [...mod._ownSymbols];
+        mod.warnings = [...mod._ownWarnings];
+        mod._linkedArchs = [];
+        if (!vhdlEntitiesByKey.has(mod.lowerName)) vhdlEntitiesByKey.set(mod.lowerName, []);
+        vhdlEntitiesByKey.get(mod.lowerName).push(mod);
+      }
+      for (const arch of file.architectures) {
+        arch._linkedEntity = undefined;
+        arch.scopes[0].parent = null;
+      }
+      for (const pkg of file.packages) {
+        if (!pkg.isBody) {
+          if (!this._packagesByLower.has(pkg.lowerName)) this._packagesByLower.set(pkg.lowerName, []);
+          this._packagesByLower.get(pkg.lowerName).push(pkg);
+        }
+      }
+    }
+
+    // Link split-file package bodies to their package headers
+    for (const file of this._files.values()) {
+      if (!file.vhdl) continue;
+      for (const pkg of file.packages) {
+        if (!pkg.isBody) continue;
+        const sameFileHdr = file.packages.find(p => !p.isBody && p.lowerName === pkg.lowerName);
+        const hdr = sameFileHdr || (this._packagesByLower.get(pkg.lowerName) || [])[0];
+        pkg._linkedHeader = hdr;
+        pkg.scopes[0].parent = hdr ? hdr.scopes[0] : null;
+      }
+    }
+
+    // Link split-file architectures to their entities (or expose orphan architectures as fallback modules)
+    const orphanArchs = [];
+    for (const file of this._files.values()) {
+      if (!file.vhdl) continue;
+      for (const unit of [...file.modules, ...file.architectures]) {
+        for (const inst of unit._ownInstances || unit.instances) {
+          if (!inst.configuration) continue;
+          const cfg = configurations.get(inst.configuration);
+          inst.type = cfg?.entity.value ?? inst.configurationName;
+          inst.architecture = cfg?.architecture;
+        }
+      }
+      for (const arch of file.architectures) {
+        const owners = vhdlEntitiesByKey.get(arch.entityLowerName) || [];
+        const owner = owners.find(candidate => candidate.file === file) || (owners.length === 1 ? owners[0] : undefined);
+        if (owner) {
+          arch._linkedEntity = owner;
+          arch.scopes[0].parent = owner.scopes[0];
+          owner._linkedArchs.push(arch);
+          owner.instances.push(...arch.instances);
+          owner.symbols.push(...arch.symbols);
+          for (const warning of arch.warnings) {
+            if (!owner.warnings.includes(warning)) owner.warnings.push(warning);
+          }
+        } else {
+          orphanArchs.push(arch);
+        }
+      }
+    }
+
+    for (const file of this._files.values()) {
+      if (!file.vhdl) continue;
+      let owner;
+      for (const unit of file.units) {
+        if (unit._linkedEntity && owner === unit._linkedEntity) owner._combinedBodyEnd = unit.bodyEnd;
+        else {
+          owner = unit.kind === 'module' && !unit.isStandaloneArch ? unit : undefined;
+          if (owner) owner._combinedBodyEnd = owner.bodyEnd;
+        }
+      }
+    }
+    this._modules = [...[...this._files.values()].flatMap(file => file.modules), ...orphanArchs];
     this._byName = new Map();
+    this._byLowerName = new Map();
     for (const mod of this._modules) {
       if (!this._byName.has(mod.name)) this._byName.set(mod.name, []);
       this._byName.get(mod.name).push(mod);
+      const lower = mod.name.toLowerCase();
+      if (!this._byLowerName.has(lower)) this._byLowerName.set(lower, []);
+      this._byLowerName.get(lower).push(mod);
+    }
+    // Only after linking the project can we distinguish p(index) from convert(p)
+    // when the index comes from an entity generic or an imported package.
+    for (const file of this._files.values()) {
+      if (!file.vhdl) continue;
+      for (const unit of file.units) {
+        const configs = unit.isStandaloneArch ? [...configurations.values()].filter(cfg =>
+          cfg.architecture === unit.archKey && vhdlSymbolKey(cfg.entity) === unit.entityLowerName && cfg.bindings.length) : [];
+        unit._instanceTokens = new Map();
+        for (const inst of unit._ownInstances || unit.instances) {
+          for (const start of [inst.start, inst.typeStart, inst.architectureStart]) {
+            if (start !== undefined) unit._instanceTokens.set(start, { inst });
+          }
+          for (const conn of [...inst.ports, ...inst.parameters]) {
+            if (conn.formalCandidates) {
+              const [outer, inner] = conn.formalCandidates;
+              const members = this._matchingModules(inst.type, true).flatMap(m => m.scopes[0].symbols);
+              const componentMembers = this._vhdlFindComponents(unit, unit.scopes[inst.scopeId], inst.componentName, inst.typeEscaped)
+                .flatMap(component => component.symbols);
+              const outerIsFormal = [...members, ...componentMembers].some(s =>
+                s.kind === conn.kind && vhdlSymbolKey(s) === vhdlSymbolKey(outer));
+              Object.assign(conn, location(unit.path, outerIsFormal ? outer : inner, conn.kind));
+            }
+            unit._instanceTokens.set(conn.start, { inst, conn });
+          }
+          inst.variants = [];
+          if (!['component', 'implicit'].includes(inst.form)) continue;
+          for (const cfg of configs) {
+            const scoped = cfg.bindings.filter(b => b.scopePath.length === inst.hierarchyScopes.length &&
+              b.scopePath.every((name, i) => name === inst.hierarchyScopes[i].key));
+            const binding = matchingBinding(scoped, inst.componentKey, vhdlSymbolKey(inst));
+            if (!binding) continue;
+            const childCfg = binding.form === 'configuration' ? configurations.get(vhdlSymbolKey(binding.target)) : undefined;
+            const rename = (ports, names) => ports.map(p => ({...p, boundName: names?.get(vhdlSymbolKey(p))?.value}));
+            inst.variants.push({ type: childCfg?.entity.value ?? binding.target.value,
+              architecture: childCfg?.architecture || binding.architecture, configuration: childCfg?.name,
+              parentConfiguration: cfg.name, ports: rename(inst.ports, binding.maps.port),
+              parameters: rename(inst.parameters, binding.maps.generic) });
+          }
+        }
+      }
     }
   }
   modules() {
     return this._modules.map(mod => this._publicModule(mod));
   }
+  // Slang omits unresolved mixed-language instances. Supplement only the
+  // immediate source block it reported, excluding any unconfirmed inner branch.
+  instancesInVerilogBlock(filePath, moduleStart, blockStart) {
+    const mod = this._files.get(fileKey(filePath))?.modules.find(m => m.start === moduleStart);
+    if (!mod || mod.vhdl) return [];
+    mod._conditionalRanges ??= conditionalSourceRanges(mod);
+    return mod.instances.filter(inst => inst.enclosingBlockStart === blockStart && !inst.conditionalContext &&
+      !mod._conditionalRanges.some(([start, end]) => start > (blockStart ?? -1) && start <= inst.bodyStart && inst.bodyEnd <= end));
+  }
+  documentUnits(filePath) {
+    const file = this._files.get(fileKey(filePath));
+    if (!file) return [];
+    if (!file.vhdl) return file.modules;
+    return file.units.map(unit => unit.isStandaloneArch ? {
+      ...unit.archSymbol, bodyStart: unit.bodyStart, bodyEnd: unit.bodyEnd, detail: 'architecture of ' + unit.entityName
+    } : unit);
+  }
+  _matchingModules(name, fromVhdl = false) {
+    if (!name) return [];
+    if (fromVhdl) return this._byLowerName.get(name.toLowerCase()) || [];
+    const exact = this._byName.get(name) || [];
+    const vhdlMatches = (this._byLowerName.get(name.toLowerCase()) || []).filter(mod => mod.vhdl && mod.name !== name);
+    return vhdlMatches.length ? [...exact, ...vhdlMatches] : exact;
+  }
   hierarchyTarget(filePath, offset, endOffset = offset) {
     const file = this._files.get(fileKey(filePath));
-    if (!file || !file.modules.length) return undefined;
+    if (!file) return undefined;
+    const units = file.vhdl ? [...file.modules, ...file.architectures] : file.modules;
+    if (!units.length) return undefined;
     const from = Math.min(offset, endOffset);
     const to = Math.max(offset, endOffset);
-    const mod = file.modules.find(item => from >= item.bodyStart && from <= item.bodyEnd)
-      || file.modules.find(item => item.bodyStart < to && item.bodyEnd > from)
-      || (file.modules.length === 1 ? file.modules[0] : undefined);
-    if (!mod) return undefined;
+    const unit = units.find(item => unitContains(item, from, from))
+      || units.find(item => unitOverlaps(item, from, to))
+      || (units.length === 1 && !file.packages?.length ? units[0] : undefined);
+    if (!unit) return undefined;
+    const owner = unit._linkedEntity || unit;
+    const localInstances = file.vhdl ? (unit._ownInstances || unit.instances) : unit.instances;
     const inst = from === to
-      ? mod.instances.find(item => from >= item.bodyStart && from <= item.bodyEnd)
-      : (mod.instances.find(item => item.typeStart < to && item.end > from)
-        || mod.instances.find(item => item.bodyStart < to && item.bodyEnd > from));
+      ? localInstances.find(item => from >= item.bodyStart && from <= item.bodyEnd)
+      : (localInstances.find(item => Math.min(item.start, item.typeStart) < to && Math.max(item.end, item.typeEnd) > from)
+        || localInstances.find(item => item.bodyStart < to && item.bodyEnd > from));
     if (inst) {
       return {
         kind: 'instance',
-        parentModule: mod.name,
-        parentPath: mod.path,
-        parentStart: mod.start,
-        parentBodyStart: mod.bodyStart,
+        instancePath: inst.path,
+        parentModule: owner.name,
+        parentPath: owner.path,
+        parentStart: owner.start,
+        parentBodyStart: owner.bodyStart,
         instName: inst.name,
         moduleName: inst.type,
         start: inst.start,
@@ -510,34 +721,57 @@ class HdlIndex {
     }
     return {
       kind: 'module',
-      moduleName: mod.name,
-      path: mod.path,
-      start: mod.start,
-      end: mod.end,
-      bodyStart: mod.bodyStart,
+      moduleName: owner.name,
+      path: owner.path,
+      start: owner.start,
+      end: owner.end,
+      bodyStart: owner.bodyStart,
+      ...(unit.archKey ? {architecture: unit.archKey} : {}),
     };
   }
-  _moduleLocations(name) { return (this._byName.get(name) || []).map(mod => location(mod.path, { start: mod.start, end: mod.end, value: mod.name }, 'module')); }
-  _connectionDefinitions(instance, connection) {
-    return (this._byName.get(instance.type) || []).flatMap(mod => mod.scopes[0].symbols.filter(symbol => symbol.name === connection.name && symbol.kind === connection.kind));
+  _moduleLocations(name, fromVhdl = false) {
+    return this._matchingModules(name, fromVhdl).map(mod =>
+      location(mod.path, { start: mod.start, end: mod.end, value: mod.name }, 'module'));
+  }
+  _connectionDefinitions(instance, connection, parentUnit = undefined, scope = undefined) {
+    const fromVhdl = !!(parentUnit?.vhdl || instance.vhdl);
+    const targets = this._matchingModules(instance.type, fromVhdl);
+    if (targets.length) {
+      return targets.flatMap(mod => {
+        const ci = !!(fromVhdl || mod.vhdl);
+        return mod.scopes[0].symbols.filter(symbol =>
+          symbol.kind === connection.kind &&
+          (ci ? symbol.name.toLowerCase() === (connection.boundName || connection.name).toLowerCase() : symbol.name === connection.name));
+      });
+    }
+    if (fromVhdl && parentUnit) {
+      const comps = this._vhdlFindComponents(parentUnit, scope || parentUnit.scopes[0], instance.type, !!instance.typeEscaped);
+      return comps.flatMap(comp => comp.symbols.filter(symbol =>
+        symbol.kind === connection.kind && symbol.name.toLowerCase() === (connection.boundName || connection.name).toLowerCase()));
+    }
+    return [];
   }
   // A presentation span for an already-confirmed target, never a source of
   // semantic references. Keep the original word ranges intact for navigation.
   instancePreview(filePath, start, end) {
     const file = this._files.get(fileKey(filePath));
     if (!file) return undefined;
-    const matches = file.modules.flatMap(mod => mod.instances).filter(instance =>
-      instance.start === start && instance.end === end);
+    const units = file.vhdl ? [...file.modules, ...file.architectures] : file.modules;
+    const matches = units.flatMap(u => file.vhdl ? (u._ownInstances || u.instances) : u.instances)
+      .filter(instance => instance.start === start && instance.end === end);
     if (matches.length !== 1) return undefined;
     const instance = matches[0];
-    if (!/[\r\n]/.test(file.text.slice(instance.typeStart, instance.start))) return undefined;
+    const spanStart = Math.min(instance.typeStart, instance.start);
+    const spanEnd = Math.max(instance.typeEnd, instance.end);
+    if (!/[\r\n]/.test(file.text.slice(spanStart, spanEnd))) return undefined;
     // Use parsed token/pair boundaries, not a backwards line or regexp search.
     // Keep the instance end so comma-separated instances remain distinct.
-    return { path: file.path, start: instance.typeStart, end: instance.end };
+    return { path: file.path, start: spanStart, end: spanEnd };
   }
   candidateSummaries(filePath, start, end) {
     const file = this._files.get(fileKey(filePath));
     if (!file || !Number.isInteger(start) || !Number.isInteger(end) || end <= start) return [];
+    const vhdlSpacedOps = new Set(['=>', '<=', ':=', '/=', '>=', '<>', '??']);
     // Use original token spelling. Collapse only gaps outside strings and escaped
     // identifiers; removing all whitespace could change an HDL expression.
     const compact = (from, to) => {
@@ -545,6 +779,7 @@ class HdlIndex {
       let result = '', previous;
       for (const token of tokens) {
         if (previous && token.start > previous.end && (previous.escaped ||
+            (file.vhdl && (vhdlSpacedOps.has(previous.value) || vhdlSpacedOps.has(token.value))) ||
             (previous.kind !== 'punctuation' && token.kind !== 'punctuation') ||
             (previous.kind === 'punctuation' && token.kind === 'punctuation' &&
               !/[()[\]{},.]/.test(previous.value + token.value)))) result += ' ';
@@ -554,32 +789,47 @@ class HdlIndex {
       return result;
     };
     const result = [];
-    for (const mod of file.modules) for (const instance of mod.instances) {
-      const type = compact(instance.typeStart, instance.typeEnd);
-      const name = compact(instance.start, instance.end);
-      const add = (label, target, kind) => result.push({label, path:file.path,
-        start:target.start, end:target.end, kind, parentModule:mod.name, instance:instance.name});
-      if ((start === instance.start && end === instance.end) ||
-          (start === instance.typeStart && (end === instance.typeEnd || end === instance.end))) {
-        add(`${type}${instance.parameterized ? ' #()' : ''} ${name} (`, instance, 'instance');
-        continue;
-      }
-      for (const connection of [...instance.parameters, ...instance.ports]) {
-        const exact = start === connection.start && end === connection.end;
-        const expression = start >= connection.expressionStart && end <= connection.expressionEnd;
-        const whole = start === connection.connectionStart && end === connection.connectionEnd;
-        if (!exact && !expression && !whole) continue;
-        const part = connection.implicit ? '.' + compact(connection.start, connection.end)
-          : compact(connection.connectionStart, connection.connectionEnd);
-        if (!part) continue;
-        add(connection.kind === 'parameter' ? `${type} #(${part}) ${name}` : `${type} ${name} (${part})`, connection, connection.kind);
+    const units = file.vhdl ? [...file.modules, ...file.architectures] : file.modules;
+    for (const unit of units) {
+      const ownerName = (unit._linkedEntity || unit).name;
+      const localInstances = file.vhdl ? (unit._ownInstances || unit.instances) : unit.instances;
+      for (const instance of localInstances) {
+        const type = compact(instance.typeStart, instance.typeEnd);
+        const name = compact(instance.start, instance.end);
+        const add = (label, target, kind) => result.push({label, path:file.path,
+          start:target.start, end:target.end, kind, parentModule:ownerName, instance:instance.name});
+        if ((start === instance.start && end === instance.end) ||
+            (start === instance.typeStart && (end === instance.typeEnd || end === instance.end)) ||
+            (instance.vhdl && start === instance.start && end === instance.typeEnd)) {
+          add(instance.vhdl
+            ? `${type}${instance.parameterized ? ' generic map ()' : ''} ${name}`
+            : `${type}${instance.parameterized ? ' #()' : ''} ${name} (`, instance, 'instance');
+          continue;
+        }
+        for (const connection of [...instance.parameters, ...instance.ports]) {
+          const exact = start === connection.start && end === connection.end;
+          const expression = start >= connection.expressionStart && end <= connection.expressionEnd;
+          const whole = start === connection.connectionStart && end === connection.connectionEnd;
+          if (!exact && !expression && !whole) continue;
+          const part = connection.implicit ? '.' + compact(connection.start, connection.end)
+            : compact(connection.connectionStart, connection.connectionEnd);
+          if (!part) continue;
+          const label = connection.kind === 'parameter'
+            ? (connection.vhdl ? `${type} generic map (${part}) ${name}` : `${type} #(${part}) ${name}`)
+            : `${type} ${name} (${part})`;
+          add(label, connection, connection.kind);
+        }
       }
     }
     if (!result.length) {
-      for (const mod of file.modules) for (const symbol of mod.symbols) {
-        if (symbol.start === start && symbol.end === end && ['port','parameter','signal'].includes(symbol.kind)) {
-          result.push({label:`${mod.name} · ${symbol.direction || symbol.kind} ${compact(start,end)}`,
-            path:file.path,start,end,kind:symbol.kind,parentModule:mod.name});
+      for (const unit of units) {
+        const ownerName = (unit._linkedEntity || unit).name;
+        const localSymbols = file.vhdl ? (unit._ownSymbols || unit.symbols) : unit.symbols;
+        for (const symbol of localSymbols) {
+          if (symbol.start === start && symbol.end === end && ['port','parameter','constant','signal'].includes(symbol.kind)) {
+            result.push({label:`${ownerName} · ${symbol.direction || symbol.kind} ${compact(start,end)}`,
+              path:file.path,start,end,kind:symbol.kind,parentModule:ownerName});
+          }
         }
       }
     }
@@ -589,13 +839,17 @@ class HdlIndex {
     const file = this._files.get(fileKey(filePath));
     if (!file || !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > file.text.length) return undefined;
     let result;
-    for (const mod of file.modules) for (const instance of mod.instances) for (const port of instance.ports) {
-      if (port.implicit || !Number.isInteger(port.connectionStart) || !Number.isInteger(port.connectionEnd)) continue;
-      const expression = start >= port.expressionStart && end <= port.expressionEnd;
-      const formal = start === port.start && end === port.end;
-      if ((!expression && !formal) || /[\r\n]/.test(file.text.slice(port.connectionStart, port.connectionEnd))) continue;
-      if (result) return undefined;
-      result = { path: file.path, start: port.connectionStart, end: port.connectionEnd };
+    const units = file.vhdl ? [...file.modules, ...file.architectures] : file.modules;
+    for (const unit of units) {
+      const localInstances = file.vhdl ? (unit._ownInstances || unit.instances) : unit.instances;
+      for (const instance of localInstances) for (const port of instance.ports) {
+        if (port.implicit || !Number.isInteger(port.connectionStart) || !Number.isInteger(port.connectionEnd)) continue;
+        const expression = start >= port.expressionStart && end <= port.expressionEnd;
+        const formal = start === port.start && end === port.end;
+        if ((!expression && !formal) || /[\r\n]/.test(file.text.slice(port.connectionStart, port.connectionEnd))) continue;
+        if (result) return undefined;
+        result = { path: file.path, start: port.connectionStart, end: port.connectionEnd };
+      }
     }
     return result;
   }
@@ -605,6 +859,7 @@ class HdlIndex {
     let tokenIndex = tokenAt(file.tokens, offset);
     if (tokenIndex > 0 && file.tokens[tokenIndex].start === offset && file.tokens[tokenIndex].kind === 'punctuation' && file.tokens[tokenIndex - 1].end === offset && file.tokens[tokenIndex - 1].kind === 'identifier') tokenIndex--;
     if (tokenIndex < 0 || file.tokens[tokenIndex].kind !== 'identifier') return undefined;
+    if (file.vhdl) return this._vhdlLocalSignal(file, tokenIndex);
     const token = file.tokens[tokenIndex];
     const mod = file.modules.find(item => token.start >= item.bodyStart && token.end <= item.bodyEnd);
     if (!mod) return undefined;
@@ -629,6 +884,68 @@ class HdlIndex {
       module: { name: mod.name, path: mod.path, start: mod.start, end: mod.end, bodyStart: mod.bodyStart, bodyEnd: mod.bodyEnd },
       references: unique(references), certain: !mod.conditional && !declaration.conditional && !hasMacro && !uncertain(token, tokenIndex) };
   }
+  _vhdlLocalSignal(file, tokenIndex) {
+    const token = file.tokens[tokenIndex];
+    if (file.tokens[tokenIndex - 1]?.value === "'" || file.tokens[tokenIndex - 1]?.value === '.') return undefined;
+    const units = [...file.modules, ...file.architectures];
+    const unit = units.find(item => unitContains(item, token.start, token.end));
+    if (!unit || unit.tokenScopes.get(tokenIndex)?.kind === 'component') return undefined;
+    const owner = unit._linkedEntity || unit;
+    const memberUnits = owner._linkedArchs?.length ? [owner, ...owner._linkedArchs] : [owner];
+    const explicitByFile = new Map();
+    for (const u of memberUnits) {
+      const fKey = fileKey(u.path);
+      if (!explicitByFile.has(fKey)) explicitByFile.set(fKey, new Set());
+      const set = explicitByFile.get(fKey);
+      for (const inst of (u._ownInstances || u.instances)) {
+        for (const conn of [...inst.ports, ...inst.parameters]) {
+          if (!conn.implicit) set.add(conn.start);
+        }
+      }
+    }
+    if (explicitByFile.get(fileKey(file.path))?.has(token.start)) return undefined;
+    const localTargets = (candFilePath, start) => unique(this.definitions(candFilePath, start).filter(target =>
+      ['port', 'signal'].includes(target.kind) &&
+      memberUnits.some(u => fileKey(u.path) === fileKey(target.path) && unitContains(u, target.start, target.end))));
+    const targets = localTargets(file.path, token.start);
+    if (targets.length !== 1) return undefined;
+    const declaration = targets[0];
+    const declarationKey = key(declaration);
+    const declSymKey = vhdlSymbolKey(declaration);
+    const uncertainIn = (u, idx) => !!u.tokenScopes.get(idx)?.generated;
+    const references = [];
+    for (const u of memberUnits) {
+      const uFile = u.file;
+      const uKey = fileKey(uFile.path);
+      const explicitSet = explicitByFile.get(uKey);
+      for (let index = 0; index < uFile.tokens.length; index++) {
+        const candidate = uFile.tokens[index];
+        if (candidate.kind !== 'identifier' || vhdlSymbolKey(candidate) !== declSymKey) continue;
+        if (!unitContains(u, candidate.start, candidate.end)) continue;
+        if (uFile.tokens[index - 1]?.value === "'" || uFile.tokens[index - 1]?.value === '.') continue;
+        if (uKey === fileKey(declaration.path) && candidate.start === declaration.start) continue;
+        if (explicitSet?.has(candidate.start)) continue;
+        const resolved = localTargets(uFile.path, candidate.start);
+        if (resolved.length === 1 && key(resolved[0]) === declarationKey) {
+          references.push(location(uFile.path, candidate, 'reference'));
+        }
+      }
+    }
+    const rangeUnit = memberUnits.find(u => fileKey(u.path) === fileKey(declaration.path) && unitContains(u, declaration.start, declaration.end));
+    return {
+      declaration,
+      module: {
+        name: owner.name,
+        path: rangeUnit.path,
+        start: rangeUnit.start,
+        end: rangeUnit.end,
+        bodyStart: rangeUnit.bodyStart,
+        bodyEnd: rangeUnit.bodyEnd
+      },
+      references: unique(references),
+      certain: !owner.conditional && !declaration.conditional && !uncertainIn(unit, tokenIndex)
+    };
+  }
   parentConnections(filePath, offset, options = {}) {
     const file = this._files.get(fileKey(filePath));
     if (!file) return undefined;
@@ -636,7 +953,7 @@ class HdlIndex {
     if (tokenIndex > 0 && file.tokens[tokenIndex].start === offset && file.tokens[tokenIndex].kind === 'punctuation' && file.tokens[tokenIndex - 1].end === offset && file.tokens[tokenIndex - 1].kind === 'identifier') tokenIndex--;
     if (tokenIndex < 0 || file.tokens[tokenIndex].kind !== 'identifier') return undefined;
     const token = file.tokens[tokenIndex];
-    const mod = file.modules.find(item => token.start >= item.bodyStart && token.end <= item.bodyEnd);
+    const mod = file.modules.find(item => unitContains(item, token.start, token.end));
     if (!mod) return undefined;
     let declaration;
     if (token.start === mod.start) declaration = location(mod.path, token, 'module', { conditional: mod.conditional });
@@ -655,25 +972,38 @@ class HdlIndex {
     // Source indexing cannot select a library definition or evaluate preprocessing.
     // The semantic backend can still use this exact declaration and owner to query
     // its actual elaborated instances when these conservative candidates are empty.
-    if ((this._byName.get(mod.name) || []).length !== 1 || mod.conditional || declaration.conditional) return { declaration, module, connections };
+    if (this._matchingModules(mod.name, !!mod.vhdl).length !== 1 || mod.conditional || declaration.conditional) return { declaration, module, connections };
     for (const parent of this._modules) {
       if (parent.conditional) continue;
-      const parentTokens = parent.file.tokens.filter(item => item.start >= parent.bodyStart && item.end <= parent.bodyEnd);
-      if (parentTokens.some(item => item.kind === 'macro')) continue;
-      const conditionalRanges = conditionalSourceRanges(parent);
-      for (const instance of parent.instances) {
-        if (instance.type !== mod.name || instance.conditional) continue;
-        if (conditionalRanges.some(([start, end]) => instance.start >= start && instance.bodyEnd <= end)) continue;
+      let conditionalRanges = [];
+      if (!parent.vhdl) {
+        const parentTokens = parent.file.tokens.filter(item => item.start >= parent.bodyStart && item.end <= parent.bodyEnd);
+        if (parentTokens.some(item => item.kind === 'macro')) continue;
+        conditionalRanges = conditionalSourceRanges(parent);
+      }
+      const ci = !!(parent.vhdl || mod.vhdl);
+      const instances = parent.instances.flatMap(inst => [inst, ...(inst.variants || []).map(v => ({ ...inst, ...v }))]);
+      for (const instance of instances) {
+        const sourceGenerate = instance.vhdl && options.includeVhdlGenerate;
+        if ((ci ? instance.type.toLowerCase() !== mod.name.toLowerCase() : instance.type !== mod.name) || (instance.conditional && !sourceGenerate)) continue;
+        if (!parent.vhdl && conditionalRanges.some(([start, end]) => instance.start >= start && instance.bodyEnd <= end)) continue;
+        const instPath = instance.path || parent.path;
+        const instFile = this._files.get(fileKey(instPath)) || parent.file;
         const extras = { parentModule: parent.name, instance: instance.name, type: instance.type };
         if (declaration.kind === 'module') {
-          connections.push(location(parent.path, { start: instance.start, end: instance.end, value: instance.name }, 'instance', extras));
+          connections.push(location(instPath, { start: instance.start, end: instance.end, value: instance.name }, 'instance', extras));
         } else {
-          const ports = instance.ports.filter(port => port.name === declaration.name && !port.conditional);
+          const ports = instance.ports.filter(port =>
+            (ci ? (port.boundName || port.name).toLowerCase() === declaration.name.toLowerCase() : port.name === declaration.name) && (!port.conditional || sourceGenerate));
           if (options.target === 'expression') {
-            const expression = ports.length === 1 ? connectionExpression(parent.file.text, { ...ports[0], ...extras }) : undefined;
-            if (expression) connections.push(expression);
+            if (instance.vhdl || ports.length === 1) {
+              for (const port of ports) {
+                const expression = connectionExpression(instFile.text, { ...port, ...extras, conditional: port.conditional && !sourceGenerate });
+                if (expression) connections.push(expression);
+              }
+            }
           } else if(options.target==='port') {
-            if(ports.length===1)connections.push({...ports[0],...extras});
+            if (instance.vhdl || ports.length === 1) connections.push(...ports.map(port => ({ ...port, ...extras })));
           } else connections.push(...ports.map(port => ({ ...port, ...extras })));
         }
       }
@@ -685,6 +1015,7 @@ class HdlIndex {
     if (!file) return [];
     const tokenIndex = tokenAt(file.tokens, offset);
     if (tokenIndex < 0 || file.tokens[tokenIndex].kind !== 'identifier') return [];
+    if (file.vhdl) return this._vhdlDefinitions(file, tokenIndex);
     const token = file.tokens[tokenIndex];
     const mod = file.modules.find(item => token.start >= item.bodyStart && token.end <= item.bodyEnd);
     if (!mod) return [];
@@ -694,7 +1025,7 @@ class HdlIndex {
       if (token.start === instance.typeStart || token.start === instance.start) return this._moduleLocations(instance.type);
       const connection = [...instance.ports, ...instance.parameters].find(p => p.start === token.start);
       if (connection) {
-        const targets = this._connectionDefinitions(instance, connection);
+        const targets = this._connectionDefinitions(instance, connection, mod, scope);
         if (connection.implicit && connection.kind === 'port') targets.push(...symbolsIn(scope, connection.name));
         return unique(targets);
       }
@@ -714,27 +1045,245 @@ class HdlIndex {
     const instances = instanceIn(scope, token.value);
     return unique(instances.flatMap(instance => this._moduleLocations(instance.type)));
   }
-  _hierarchical(mod, scope, chain) {
+  _vhdlUsesFor(unit, scope) {
+    const uses = [];
+    for (let s = scope; s; s = s.parent) {
+      if (s._uses?.length) uses.push(...s._uses);
+    }
+    if (unit?._uses?.length) uses.push(...unit._uses);
+    if (unit?._linkedEntity?._uses?.length) uses.push(...unit._linkedEntity._uses);
+    if (unit?._linkedHeader?._uses?.length) uses.push(...unit._linkedHeader._uses);
+    return uses;
+  }
+  _vhdlFindComponents(unit, scope, name, escaped = false) {
+    const targetKey = escaped ? `\\${name}\\` : name.toLowerCase();
+    for (let s = scope; s; s = s.parent) {
+      const local = (s._components || []).filter(c => c.lowerName === targetKey);
+      if (local.length) return local;
+    }
+    const uses = this._vhdlUsesFor(unit, scope);
+    const results = [];
+    for (const u of uses) {
+      if (!u.all && u.itemLower !== targetKey) continue;
+      for (const pkg of this._packagesByLower.get(u.pkgLower) || []) {
+        results.push(...(pkg._components || []).filter(c => c.lowerName === targetKey));
+      }
+    }
+    return results;
+  }
+  _vhdlPackageLocations(pkgLower) {
+    return (this._packagesByLower.get(pkgLower) || []).map(pkg =>
+      location(pkg.path, { start: pkg.start, end: pkg.end, value: pkg.name, ...(pkg.escaped ? { escaped: true } : {}) }, 'package'));
+  }
+  _vhdlResolveUnqualified(unit, scope, token, kinds = undefined) {
+    const targetKey = vhdlSymbolKey(token);
+    const matchesKind = sym => !kinds || kinds.includes(sym.kind);
+    const local = vhdlSymbolsIn(scope, token).filter(matchesKind);
+    if (local.length) return local;
+    const uses = this._vhdlUsesFor(unit, scope);
+    const explicit = [];
+    for (const u of uses) {
+      if (u.all || u.itemLower !== targetKey) continue;
+      for (const pkg of this._packagesByLower.get(u.pkgLower) || []) {
+        explicit.push(...pkg.scopes[0].symbols.filter(sym => vhdlSymbolKey(sym) === targetKey && matchesKind(sym)));
+      }
+    }
+    if (explicit.length) return explicit;
+    const wildcard = [];
+    for (const u of uses) {
+      if (!u.all) continue;
+      for (const pkg of this._packagesByLower.get(u.pkgLower) || []) {
+        wildcard.push(...pkg.scopes[0].symbols.filter(sym => vhdlSymbolKey(sym) === targetKey && matchesKind(sym)));
+      }
+    }
+    return wildcard;
+  }
+  _vhdlRecordFields(symbol) {
+    const seen = new Set();
+    while (symbol && !seen.has(symbol)) {
+      seen.add(symbol);
+      const owner = this._files.get(fileKey(symbol.path))?.units?.find(u => unitContains(u, symbol.start, symbol.end));
+      const fields = owner?._recordFields.get(symbol.start);
+      if (fields) return fields;
+      const mark = owner?._symbolTypes.get(symbol.start);
+      if (!mark) return;
+      const types = mark.pkgKey
+        ? (this._packagesByLower.get(mark.pkgKey) || []).flatMap(pkg => pkg.scopes[0].symbols.filter(s =>
+            ['type', 'subtype'].includes(s.kind) && vhdlSymbolKey(s) === vhdlSymbolKey(mark.token)))
+        : this._vhdlResolveUnqualified(owner, owner.scopes[symbol.scopeId], mark.token, ['type', 'subtype']);
+      const matches = unique(types);
+      symbol = matches.length === 1 ? matches[0] : undefined;
+    }
+  }
+  _vhdlDefinitions(file, tokenIndex) {
+    const token = file.tokens[tokenIndex];
+    // Context `use lib.pkg.item;` clauses (both top-level and inside declarative regions)
+    for (const u of file.uses || []) {
+      if (u.pkgToken && token.start === u.pkgToken.start) {
+        return unique(this._vhdlPackageLocations(u.pkgLower));
+      }
+      if (u.itemToken && token.start === u.itemToken.start) {
+        if (u.all) return [];
+        const targets = [];
+        for (const pkg of this._packagesByLower.get(u.pkgLower) || []) {
+          targets.push(...pkg.scopes[0].symbols.filter(sym => vhdlSymbolKey(sym) === u.itemLower));
+        }
+        return unique(targets);
+      }
+    }
+
+    const unit = file.units.find(item => unitContains(item, token.start, token.end));
+    if (!unit) return [];
+
+    // Direct self/closing/header reference tokens
+    if (unit.kind === 'package') {
+      if (token.start === unit.start || unit._entityRefTokens?.has(token.start)) {
+        const locs = this._vhdlPackageLocations(unit.lowerName);
+        return locs.length ? unique(locs) : [location(unit.path, { start: unit.start, end: unit.end, value: unit.name }, 'package')];
+      }
+    } else if (!unit.isStandaloneArch && token.start === unit.start) {
+      return this._moduleLocations(unit.name, true).filter(loc => fileKey(loc.path) === fileKey(file.path) && loc.start === token.start);
+    } else if (unit._entityRefTokens?.has(token.start)) {
+      const entName = unit.entityName || unit.name;
+      return unique(this._moduleLocations(entName, true));
+    }
+
+    if (unit._localRefTargets?.has(token.start)) {
+      return [unit._localRefTargets.get(token.start)];
+    }
+
+    const scope = unit.tokenScopes.get(tokenIndex) || unit.scopes[0];
+
+    // VHDL attribute suffix `sig'event` -> only resolve user-declared attributes, never ordinary signals
+    if (file.tokens[tokenIndex - 1]?.value === "'") {
+      return unique(this._vhdlResolveUnqualified(unit, scope, token, ['attribute']));
+    }
+
+    // Instantiation labels, entity/component targets, and formal port/generic maps
+    const hit = unit._instanceTokens.get(token.start);
+    if (hit) {
+      const { inst, conn } = hit;
+      if (conn) {
+        const variants = (inst.variants || []).flatMap(variant => {
+          const connections = conn.kind === 'parameter' ? variant.parameters : variant.ports;
+          const formal = connections.find(p => p.start === conn.start);
+          return this._connectionDefinitions({ ...inst, ...variant }, formal, unit, scope);
+        });
+        if (variants.length && !this._matchingModules(inst.type, true).length) return unique(variants);
+        return unique([...variants, ...this._connectionDefinitions(inst, conn, unit, scope)]);
+      }
+      if (token.start === inst.architectureStart) {
+        return this._matchingModules(inst.type, true)
+          .flatMap(mod => mod._linkedArchs || []).filter(a => a.archKey === inst.architecture).map(a => a.archSymbol);
+      }
+      const modTargets = [inst, ...(inst.variants || [])].flatMap(i => this._moduleLocations(i.type, true));
+      if (modTargets.length) return unique(modTargets);
+      const comps = this._vhdlFindComponents(unit, scope, inst.componentName, inst.typeEscaped);
+      return unique(comps.map(c => c.symbol).filter(Boolean));
+    }
+
+    // Selected / dotted name chains: `pkg.item`, `work.pkg.item`, `rec.field`, `arr(i).field`, `u_inst.sig`
+    const chainTokens = [token];
+    let cursor = tokenIndex;
+    while (file.tokens[cursor - 1]?.value === '.') {
+      let previous = cursor - 2;
+      while ((file.tokens[previous]?.value === ')' || file.tokens[previous]?.value === ']') && file.pairs.has(previous)) {
+        previous = file.pairs.get(previous) - 1;
+      }
+      if (file.tokens[previous]?.kind !== 'identifier') return [];
+      chainTokens.unshift(file.tokens[previous]);
+      cursor = previous;
+    }
+
+    if (chainTokens.length === 1 && file.tokens[tokenIndex + 1]?.value === '.') {
+      // Clicked package prefix in `pkg.item` (or `work.pkg.item` handled below when chainTokens.length === 2)
+      const local = vhdlSymbolsIn(scope, token);
+      if (local.length) return local;
+      const pkgLocs = this._vhdlPackageLocations(vhdlSymbolKey(token));
+      if (pkgLocs.length) return unique(pkgLocs);
+    }
+
+    if (chainTokens.length > 1) {
+      const baseSyms = this._vhdlResolveUnqualified(unit, scope, chainTokens[0]);
+      if (baseSyms.length) {
+        let fields = baseSyms;
+        for (const field of chainTokens.slice(1)) {
+          fields = fields.flatMap(s => (this._vhdlRecordFields(s) || []).filter(f => vhdlSymbolKey(f) === vhdlSymbolKey(field)));
+        }
+        return unique(fields);
+      }
+      // 1. Check `work.pkg` (when user clicks `pkg` in `work.pkg.item` or `entity work.sub`)
+      if (chainTokens.length === 2 && file.tokens[tokenIndex + 1]?.value === '.') {
+        const pkgLocs = this._vhdlPackageLocations(vhdlSymbolKey(token));
+        if (pkgLocs.length) return unique(pkgLocs);
+      }
+      // 2. Check `pkg.item` or `lib.pkg.item`
+      const pkgCandidate = chainTokens.length === 2 ? chainTokens[0] : (chainTokens.length === 3 ? chainTokens[1] : undefined);
+      if (pkgCandidate) {
+        const pkgs = this._packagesByLower.get(vhdlSymbolKey(pkgCandidate)) || [];
+        if (pkgs.length) {
+          const itemTok = chainTokens.at(-1);
+          if (!itemTok.escaped && itemTok.lower === 'all') return [];
+          const itemKey = vhdlSymbolKey(itemTok);
+          const pkgItems = pkgs.flatMap(pkg => pkg.scopes[0].symbols.filter(sym => vhdlSymbolKey(sym) === itemKey));
+          if (pkgItems.length) return unique(pkgItems);
+          const pkgComps = pkgs.flatMap(pkg => (pkg._components || []).filter(c => c.lowerName === itemKey).map(c => c.symbol).filter(Boolean));
+          if (pkgComps.length) return unique(pkgComps);
+        }
+      }
+      // 4. Hierarchical instance path `u_inst.sig`
+      const ownerMod = unit._linkedEntity || unit;
+      return unique(this._hierarchical(ownerMod, scope, chainTokens.map(t => t.value), true));
+    }
+
+    const self = scope.symbols.find(s => s.path === file.path && s.start === token.start);
+    if (self) return [self];
+    const symbols = this._vhdlResolveUnqualified(unit, scope, token);
+    if (symbols.length) return unique(symbols);
+    const instances = vhdlInstanceIn(scope, token);
+    if (instances.length) {
+      return unique(instances.flatMap(inst => {
+        const mods = this._moduleLocations(inst.type, true);
+        if (mods.length) return mods;
+        return this._vhdlFindComponents(unit, scope, inst.type, !!inst.typeEscaped).map(c => c.symbol).filter(Boolean);
+      }));
+    }
+    return [];
+  }
+  _hierarchical(mod, scope, chain, fromVhdl = false) {
+    const sameName = (a, b, ci) => ci ? String(a || '').toLowerCase() === String(b || '').toLowerCase() : a === b;
     let contexts = [{ mod, scope }];
     for (let i = 0; i < chain.length; i++) {
       const name = chain[i];
       const final = i === chain.length - 1;
       const next = []; const locations = [];
       for (const context of contexts) {
-        if (i === 0 && name === context.mod.name) { next.push({ mod: context.mod, scope: context.mod.scopes[0] }); continue; }
-        const instances = i === 0 ? instanceIn(context.scope, name) : context.scope.instances.filter(instance => instance.name === name);
+        const ci = !!(fromVhdl || context.mod.vhdl);
+        if (i === 0 && sameName(name, context.mod.name, ci)) { next.push({ mod: context.mod, scope: context.mod.scopes[0] }); continue; }
+        const archScopes = context.scope === context.mod.scopes[0] && context.mod.vhdl
+          ? [
+              ...context.scope.children.filter(c => c.kind === 'architecture'),
+              ...(context.mod._linkedArchs || []).flatMap(a => a.scopes[0].children.filter(c => c.kind === 'architecture'))
+            ]
+          : [];
+        const searchScopes = [context.scope, ...archScopes];
+        const instances = i === 0
+          ? (ci ? vhdlInstanceIn(context.scope, { value: name, lower: name.toLowerCase() }) : instanceIn(context.scope, name))
+          : searchScopes.flatMap(s => s.instances.filter(instance => sameName(instance.name, name, ci)));
         for (const instance of instances) {
-          if (final) locations.push(...this._moduleLocations(instance.type));
-          else for (const child of this._byName.get(instance.type) || []) next.push({ mod: child, scope: child.scopes[0] });
+          if (final) locations.push(...this._moduleLocations(instance.type, ci));
+          else for (const child of this._matchingModules(instance.type, ci)) next.push({ mod: child, scope: child.scopes[0] });
         }
-        let scopes = context.scope.children.filter(child => child.name === name);
+        let scopes = searchScopes.flatMap(s => s.children.filter(child => child.kind !== 'architecture' && sameName(child.name, name, ci)));
         // An explicit generate region has no HDL path component.
-        scopes = scopes.concat(context.scope.children.filter(child => child.kind === 'generate').flatMap(child => child.children.filter(nested => nested.name === name)));
+        scopes = scopes.concat(searchScopes.flatMap(s => s.children.filter(child => child.kind === 'generate')).flatMap(child => child.children.filter(nested => sameName(nested.name, name, ci))));
         if (i === 0) {
-          for (let parent = context.scope.parent; parent && !scopes.length; parent = parent.parent) scopes = parent.children.filter(child => child.name === name);
+          for (let parent = context.scope.parent; parent && !scopes.length; parent = parent.parent) {
+            scopes = parent.children.filter(child => child.kind !== 'architecture' && sameName(child.name, name, ci));
+          }
         }
         for (const child of scopes) next.push({ mod: context.mod, scope: child });
-        if (final) locations.push(...context.scope.symbols.filter(symbol => symbol.name === name));
+        if (final) locations.push(...searchScopes.flatMap(s => s.symbols.filter(symbol => sameName(symbol.name, name, ci))));
       }
       if (final) return locations;
       contexts = next;

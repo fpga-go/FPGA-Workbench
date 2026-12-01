@@ -1,6 +1,8 @@
 # FPGA Workbench 使用说明
 
-在 VS Code 中选择 Vivado `.xpr`、Diamond `.lpf` / `.ldf` 或 Libero `.prjx` 工程。可浏览文件、查看模块层级，并跳转 Verilog/SystemVerilog 定义。
+在 VS Code 中选择 Vivado、Diamond 或 Libero 工程。
+也可以打开 Filelist 工程。
+从文件树打开源码，通过模块层级查看实例。
 
 作者：**fpga-go** · 联系：[fpga_go@163.com](mailto:fpga_go@163.com)
 
@@ -28,7 +30,20 @@ Windows x64 安装包自带 slang-server v0.3.0，无需另装 Python、Ctags �
 | 右键“FPGA: 速览本地定义与上层连接（当前工程）” | 使用当前 XPR 的本地定义和上层连接结果展开速览 |
 | `Shift + F12`，或右键“FPGA: 查找引用（当前工程）” | 查看符号的引用位置 |
 
-对于 `child u_child (.clk(clk))`，点击 `child` 查看模块定义，点击左侧 `.clk` 查看子模块端口，点击右侧 `clk` 查看父模块的信号声明。默认由 slang 处理语义查询；内置结构索引支持常见模块、参数、非 ANSI 端口和实例路径。
+以 `child u_child (.clk(clk))` 为例。
+点击 `child` 查看模块定义。
+点击左侧 `.clk` 查看子模块端口。
+点击右侧 `clk` 查看父模块信号。
+slang 默认处理 Verilog 和 SystemVerilog 语义查询。
+VHDL 使用内置结构索引。
+在混合语言工程中，实例名和端口名支持跨语言跳转。
+
+实体和架构可放在不同的 VHDL 文件中。
+大纲显示当前文件内的实体和架构。
+模块层级按源码显示生成语句和块内的实例。
+VHDL 索引保留各生成分支，循环按源码显示一次。
+在 `p => s` 中，点击 `p` 查看子模块端口。
+点击 `s` 查看当前作用域内的声明。
 
 在信号声明或使用位置按 `Ctrl + 单击` 或 `F12`。
 列表包含本地定义和本模块内绑定同一声明的引用。
@@ -257,7 +272,10 @@ timescale 警告默认忽略。
 
 ## 当前边界
 
-加密 IP、未生成 HDL 的 XCI/BD、缺失 include、缺失器件仿真库，以及未纳入 XPR 的外部源文件，可能使层级或语义不完整。VHDL、XDC、BD 和 XCI 可从文件树打开；本版定义跳转面向 Verilog/SystemVerilog。
+加密 IP 或缺少生成文件的 XCI/BD 可能使层级不完整。
+缺少 include 或器件库可能影响语义查询。
+索引只读取当前工程选中的源文件。
+可从文件树打开 XDC、BD 和 XCI 文件。
 
 缺少模块时，先检查当前文件集、宏和 include 配置，再查看输出面板。多个同名定义可能返回多个候选位置。语义后端返回空结果时，不会使用未展开条件分支补出未经确认的跳转目标。
 

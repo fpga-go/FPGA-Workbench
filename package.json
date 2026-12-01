@@ -2,7 +2,7 @@
   "name": "fpga-workbench",
   "displayName": "FPGA Workbench · 工程导航",
   "description": "任意目录打开文件夹，选中工程文件，剩下的交给我吧。",
-  "version": "0.2.36",
+  "version": "0.2.37",
   "publisher": "fpga-go",
   "icon": "media/fpga-go-marketplace.png",
   "galleryBanner": {
@@ -26,6 +26,7 @@
     "Libero",
     "Verilog",
     "SystemVerilog",
+    "VHDL",
     "XPR",
     "LPF",
     "LDF",
@@ -35,6 +36,7 @@
   "activationEvents": [
     "onLanguage:verilog",
     "onLanguage:systemverilog",
+    "onLanguage:vhdl",
     "workspaceContains:**/*.xpr",
     "workspaceContains:**/*.lpf",
     "workspaceContains:**/*.ldf",
@@ -292,27 +294,27 @@
       "editor/context": [
         {
           "command": "fpgaWorkbench.configureLint",
-          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@14"
         },
         {
           "command": "fpgaWorkbench.runLint",
-          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@13"
         },
         {
           "command": "fpgaWorkbench.peekDefinition",
-          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh)$/",
+          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@10"
         },
         {
           "command": "fpgaWorkbench.gotoDefinition",
-          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh)$/",
+          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@11"
         },
         {
           "command": "fpgaWorkbench.parentConnections",
-          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh)$/",
+          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@12"
         }
       ]
@@ -339,6 +341,18 @@
           "SystemVerilog"
         ],
         "configuration": "language-configuration.json"
+      },
+      {
+        "id": "vhdl",
+        "extensions": [
+          ".vhd",
+          ".vhdl"
+        ],
+        "aliases": [
+          "VHDL",
+          "vhdl"
+        ],
+        "configuration": "vhdl-language-configuration.json"
       }
     ],
     "grammars": [

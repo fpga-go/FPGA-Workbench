@@ -8,7 +8,8 @@
 - **Libero (Microsemi)**：`.prjx`
 - **Filelist / All Files**：`.f` / `*.*`（选择未知类型文件时按 Filelist 解析）
 
-在 VS Code 中打开现有 Vivado、Diamond、Libero 或 Filelist 工程，浏览文件、查看模块层级，跳转 Verilog/SystemVerilog 定义。
+在 VS Code 中选择上述任一工程。
+通过模块层级浏览实例，在编辑器中跳转到定义。
 
 ## 选中工程，即可导航
 
@@ -56,7 +57,12 @@
 
 ## 支持范围
 
-当前安装包面向 **Windows x64 / VS Code 1.96+**，自带 slang-server，无需另装语言服务。定义跳转面向 **Verilog / SystemVerilog**；综合、实现、仿真和硬件下载继续使用 FPGA 工具链。
+Windows x64 安装包适用于 VS Code 1.96 及以上版本。
+安装包自带 slang-server。
+模块层级与定义跳转支持 Verilog、SystemVerilog 和 VHDL。
+混合语言工程支持跨语言跳转。
+VHDL 使用内置结构索引。
+综合、实现、仿真和硬件下载使用 FPGA 工具链。
 
 加密 IP、未生成的 HDL、缺失 include 或器件库可能影响导航。更多设置与限制见[使用说明](https://github.com/fpga-go/FPGA-Workbench/blob/v0.2.11/docs/USAGE.md)。
 

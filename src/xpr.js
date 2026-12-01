@@ -6,7 +6,9 @@ const { XMLParser, XMLValidator } = require('fast-xml-parser');
 const { readSource } = require('./encoding');
 const { HdlIndex } = require('./indexer');
 
-const HDL_EXTENSIONS = new Set(['.v', '.sv', '.vh', '.svh']);
+const HDL_EXTENSIONS = new Set(['.v', '.sv', '.vh', '.svh', '.vhd', '.vhdl']);
+const isVhdlPath = file => /\.(?:vhd|vhdl)$/i.test(String(file || ''));
+const ipStubType = file => isVhdlPath(file) ? 'VHDL IP Stub' : 'Verilog IP Stub';
 const LATTICE_IP_EXTENSIONS = new Set(['.ipx', '.sbx', '.lpc']);
 const LIBERO_IP_EXTENSIONS = new Set(['.cxf', '.sbx', '.cxz', '.ccz']);
 const LPF_KEYWORDS = new Set([
@@ -277,7 +279,7 @@ async function candidateLatticeIpFiles(ipPath) {
           for (const f of array(pkg && pkg.File)) {
             const type = String(f.type || '').toLowerCase();
             const name = String(f.name || '');
-            if (name && (type === 'top_level_verilog' || type === 'top_level_systemverilog')) {
+            if (name && (type === 'top_level_verilog' || type === 'top_level_systemverilog' || type === 'top_level_vhdl')) {
               stubs.push(resolveXprPath(name, ipPath));
             }
           }
@@ -285,38 +287,59 @@ async function candidateLatticeIpFiles(ipPath) {
       }
     } catch (_) {}
   }
-  stubs.push(path.join(dir, `${stem}.v`), path.join(dir, `${stem}_stub.v`));
-  const netlist = path.join(dir, `${stem}_sim_netlist.v`);
-  return { stubs: unique(stubs), netlist };
+  stubs.push(
+    path.join(dir, `${stem}.v`),
+    path.join(dir, `${stem}_stub.v`),
+    path.join(dir, `${stem}.vhd`),
+    path.join(dir, `${stem}_stub.vhd`)
+  );
+  const netlists = [
+    path.join(dir, `${stem}_sim_netlist.v`),
+    path.join(dir, `${stem}_sim_netlist.vhd`),
+  ];
+  return { stubs: unique(stubs), netlist: netlists[0], netlists };
 }
 
 async function inferTopFromSources(sourceFiles, lpf, preferredName) {
   if (!sourceFiles.length) return '';
   const index = new HdlIndex();
-  const portMap = new Map();
+  const entries = [];
   for (const file of sourceFiles) {
     try {
       const text = await readSource(file, 'auto');
-      index.update(file, text);
+      entries.push([file, text]);
     } catch (_) {}
   }
+  if (!entries.length) return '';
+  index.updateBatch(entries);
+
   const mods = index.modules();
   if (!mods.length) return '';
-  for (const file of index._files.values()) {
-    for (const mod of file.modules) {
-      const ports = new Set((mod.scopes[0]?.symbols || []).filter(s => s.kind === 'port').map(s => s.name));
-      portMap.set(mod.name, ports);
+
+  const calledExact = new Set();
+  const allCalledLower = new Set();
+  const calledLowerFromVhdl = new Set();
+  for (const mod of mods) {
+    for (const inst of mod.instances.flatMap(i => [i, ...(i.variants || [])])) {
+      if (!inst?.type) continue;
+      calledExact.add(inst.type);
+      allCalledLower.add(inst.type.toLowerCase());
+      if (mod.vhdl) calledLowerFromVhdl.add(inst.type.toLowerCase());
     }
   }
-  const called = new Set(mods.flatMap(m => m.instances.map(i => i.type)));
-  const roots = mods.filter(m => !called.has(m.name));
+  const isCalled = mod => mod.vhdl
+    ? allCalledLower.has(mod.name.toLowerCase())
+    : (calledExact.has(mod.name) || calledLowerFromVhdl.has(mod.name.toLowerCase()));
+
+  const roots = mods.filter(m => !isCalled(m));
   const candidates = roots.length ? roots : mods;
   if (lpf?.ports?.length) {
     let best = null;
     let bestScore = 0;
     for (const mod of candidates) {
-      const declared = portMap.get(mod.name) || new Set();
-      const score = lpf.ports.filter(p => declared.has(p)).length;
+      const declared = new Set(mod.symbols.filter(s => s.scopeId === 0 && s.kind === 'port').map(s => s.name));
+      const declaredLower = mod.vhdl ? new Set([...declared].map(p => p.toLowerCase())) : null;
+      const score = lpf.ports.filter(p => mod.vhdl ? declaredLower.has(p.toLowerCase()) : declared.has(p)).length;
       if (score > bestScore) { bestScore = score; best = mod; }
     }
     if (best && bestScore > 0) return best.name;
@@ -386,10 +409,10 @@ async function loadBaliProject(ldfPath, xml, root, options = {}) {
       const enabled = ![src.excluded, ...(srcOpts.get('excluded') || []), ...(srcOpts.get('isdisabled') || []), ...(srcOpts.get('autodisabled') || [])].filter(Boolean).some(truth)
         && ![src.enabled, ...(srcOpts.get('enabled') || []), ...(srcOpts.get('isenabled') || [])].filter(Boolean).some(falsehood);
       if (enabled && !sourceTop) {
-        sourceTop = first(srcOpts, 'top_module') || first(srcOpts, 'top') || String(src.top_module || '');
+        sourceTop = first(srcOpts, 'top_module') || first(srcOpts, 'top') || first(srcOpts, 'top_entity') || String(src.top_module || src.top_entity || '');
       }
     }
-    const top = first(props, 'top') || first(props, 'topmodule') || first(props, 'top_module') || sourceTop || first(props, 'def_top');
+    const top = first(props, 'top') || first(props, 'topmodule') || first(props, 'top_module') || first(props, 'top_entity') || sourceTop || first(props, 'def_top');
     return {
       name: String(node.title || node.name || ''),
       type: 'DesignSrcs',
@@ -490,7 +513,7 @@ async function loadBaliProject(ldfPath, xml, root, options = {}) {
         try { exists = await isFile(candidate); } catch (error) { warnings.push(`无法检查 IP 声明：${error.message}`); }
         if (!exists) continue;
         if (!known.has(key(candidate))) {
-          files.push({ ...file, path: candidate, rawPath: candidate, type: 'Verilog IP Stub', exists: true, existence: 'exists', generated: true, origin: file.path });
+          files.push({ ...file, path: candidate, rawPath: candidate, type: ipStubType(candidate), exists: true, existence: 'exists', generated: true, origin: file.path });
           known.add(key(candidate));
         }
         break;
@@ -511,11 +534,21 @@ async function loadBaliProject(ldfPath, xml, root, options = {}) {
     const reference = { path: file.path, rawPaths: [file.rawPath], filesets: [file.fileset],
       existence: file.existence, netlistPath: null, netlistExistence: 'unknown', artifactPaths: [] };
     if (file.path) {
-      const { stubs, netlist } = await candidateLatticeIpFiles(file.path);
+      const { stubs, netlist, netlists } = await candidateLatticeIpFiles(file.path);
       reference.netlistPath = netlist;
-      reference.artifactPaths = unique([...stubs, netlist]);
-      try { reference.netlistExistence = await isFile(reference.netlistPath) ? 'exists' : 'missing'; }
-      catch (error) { warnings.push(`无法检查 IP 仿真网表候选路径 ${reference.netlistPath}：${error.message}`); }
+      reference.artifactPaths = unique([...stubs, ...netlists]);
+      try {
+        let foundNetlist = null;
+        for (const candidateNetlistPath of netlists) {
+          if (await isFile(candidateNetlistPath)) { foundNetlist = candidateNetlistPath; break; }
+        }
+        if (foundNetlist) {
+          reference.netlistPath = foundNetlist;
+          reference.netlistExistence = 'exists';
+        } else {
+          reference.netlistExistence = 'missing';
+        }
+      } catch (error) { warnings.push(`无法检查 IP 仿真网表候选路径 ${reference.netlistPath}：${error.message}`); }
     }
     seenReferences.set(identity, reference);
     ipReferences.push(reference);
@@ -639,7 +672,7 @@ async function collectStandaloneHdlFiles(rootDir) {
         if (!skipDirs.test(entry.name)) await walk(fullPath, depth + 1);
       } else if (entry.isFile()) {
         const ext = path.extname(entry.name).toLowerCase();
-        if (HDL_EXTENSIONS.has(ext) || ext === '.vhd' || ext === '.vhdl' || ext === '.sdc') {
+        if (HDL_EXTENSIONS.has(ext) || ext === '.sdc') {
           discovered.push(fullPath);
         }
       }
@@ -774,9 +807,11 @@ function candidateStubs(xci, xpr) {
   const name = path.basename(xci, path.extname(xci));
   const candidates = [];
   if (relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
-    candidates.push(path.join(root, `${stem}.gen`, path.dirname(relative), `${name}_stub.v`));
+    const genDir = path.join(root, `${stem}.gen`, path.dirname(relative));
+    candidates.push(path.join(genDir, `${name}_stub.v`), path.join(genDir, `${name}_stub.vhd`));
   }
-  candidates.push(path.join(path.dirname(xci), `${name}_stub.v`));
+  const xciDir = path.dirname(xci);
+  candidates.push(path.join(xciDir, `${name}_stub.v`), path.join(xciDir, `${name}_stub.vhd`));
   return unique(candidates);
 }
 
@@ -1206,13 +1241,13 @@ async function candidateLiberoIpFiles(cxfPath) {
         const comp = parser.parse(xml).Component;
         for (const fset of array(comp?.fileSets?.fileSet)) {
           const fsetId = String(fset?.fileSetId || '').toUpperCase();
-          if (fsetId && !fsetId.includes('HDL')) continue;
+          if (fsetId && !fsetId.includes('HDL') && !fsetId.includes('VERILOG')) continue;
           for (const f of array(fset?.file)) {
             const name = String(f?.name || '').trim();
             const ftype = String(f?.fileType || '').toLowerCase();
             if (!name) continue;
             const ext = path.extname(name).toLowerCase();
-            if (HDL_EXTENSIONS.has(ext) || /verilog/i.test(ftype)) {
+            if (HDL_EXTENSIONS.has(ext) || /verilog|vhdl/i.test(ftype)) {
               stubs.push(path.resolve(dir, name.replace(/\\/g, '/')));
             }
           }
@@ -1220,9 +1255,17 @@ async function candidateLiberoIpFiles(cxfPath) {
       }
     } catch (_) {}
   }
-  stubs.push(path.join(dir, `${stem}.v`), path.join(dir, `${stem}.sv`));
-  const netlist = path.join(dir, `${stem}_sim_netlist.v`);
-  return { stubs: unique(stubs), netlist };
+  stubs.push(
+    path.join(dir, `${stem}.v`),
+    path.join(dir, `${stem}.sv`),
+    path.join(dir, `${stem}.vhd`),
+    path.join(dir, `${stem}.vhdl`)
+  );
+  const netlists = [
+    path.join(dir, `${stem}_sim_netlist.v`),
+    path.join(dir, `${stem}_sim_netlist.vhd`),
+  ];
+  return { stubs: unique(stubs), netlist: netlists[0], netlists };
 }
 
 async function readSynplifyOptions(synPrjPaths, prjxPath, recordedProjectLocation) {
@@ -1240,7 +1283,7 @@ async function readSynplifyOptions(synPrjPaths, prjxPath, recordedProjectLocatio
         const opt = words[1];
         const val = words[2] === '-set' ? words[3] : words[2];
         if (opt === '-part' && val && !result.part) result.part = val;
-        else if (opt === '-top_module' && val && !result.top) result.top = val.replace(/::.*$/, '');
+        else if (opt === '-top_module' && val && !result.top) result.top = val.replace(/::.*$/, '').split('.').at(-1);
         else if (opt === '-include_path' && val) {
           for (const part of val.split(/[;]+/).map(s => s.trim()).filter(Boolean)) {
             try { result.includeDirs.push(await resolveLiberoPath(part, prjxPath, recordedProjectLocation)); } catch (_) {}
@@ -1264,7 +1307,8 @@ function liberoFileType(rawPath, fileKind) {
   if (fileKind === 'sdc') return 'SDC';
   if (fileKind === 'fdc') return 'FDC';
   if (fileKind === 'ndc') return 'NDC';
-  if (['hdl', 'tb_hdl', 'stimulus', 'sim_hdl'].includes(fileKind)) return 'Verilog';
+  if (fileKind === 'vhdl') return 'VHDL';
+  if (['hdl', 'tb_hdl', 'stimulus', 'sim_hdl', 'verilog', 'systemverilog'].includes(fileKind)) return 'Verilog';
   return fileKind || 'File';
 }
 
@@ -1324,7 +1368,7 @@ async function loadLiberoProject(prjxPath, options = {}) {
     }
     const ext = path.extname(entry.rawPath).toLowerCase();
     const relevant = entry.fileKind ? designKinds.has(entry.fileKind)
-      : (HDL_EXTENSIONS.has(ext) || ['.vhd', '.vhdl', '.pdc', '.sdc', '.fdc', '.ndc', '.gcf', '.cxf', '.sbx'].includes(ext));
+      : (HDL_EXTENSIONS.has(ext) || ['.pdc', '.sdc', '.fdc', '.ndc', '.gcf', '.cxf', '.sbx'].includes(ext));
     if (!relevant) continue;
     rawEntries.push(entry);
   }
@@ -1375,7 +1419,7 @@ async function loadLiberoProject(prjxPath, options = {}) {
       path: resolved,
       rawPath: entry.rawPath,
       fileset: main.name,
-      type: isGeneratedStub ? 'Verilog IP Stub' : liberoFileType(entry.rawPath, entry.fileKind),
+      type: isGeneratedStub ? ipStubType(entry.rawPath) : liberoFileType(entry.rawPath, entry.fileKind),
       exists: false,
       existence: 'unknown',
       enabled,
@@ -1411,7 +1455,7 @@ async function loadLiberoProject(prjxPath, options = {}) {
         try { exists = await isFile(candidate); } catch (error) { warnings.push(`无法检查 IP 声明：${error.message}`); }
         if (!exists) continue;
         if (!known.has(key(candidate))) {
-          files.push({ ...file, path: candidate, rawPath: candidate, type: 'Verilog IP Stub', exists: true, existence: 'exists', generated: true, origin: file.path });
+          files.push({ ...file, path: candidate, rawPath: candidate, type: ipStubType(candidate), exists: true, existence: 'exists', generated: true, origin: file.path });
           known.add(key(candidate));
         }
         break;
@@ -1433,12 +1477,22 @@ async function loadLiberoProject(prjxPath, options = {}) {
     const reference = { path: file.path, rawPaths: [file.rawPath], filesets: [file.fileset],
       existence: file.existence, netlistPath: null, netlistExistence: 'unknown', artifactPaths: [] };
     if (file.path) {
-      const { stubs, netlist } = await candidateLiberoIpFiles(file.path);
+      const { stubs, netlist, netlists } = await candidateLiberoIpFiles(file.path);
       const childStubs = files.filter(f => f.generated && f.origin && f.path && key(f.origin) === key(file.path)).map(f => f.path);
       reference.netlistPath = netlist;
-      reference.artifactPaths = unique([...childStubs, ...stubs, netlist]);
-      try { reference.netlistExistence = await isFile(reference.netlistPath) ? 'exists' : 'missing'; }
-      catch (error) { warnings.push(`无法检查 IP 仿真网表候选路径 ${reference.netlistPath}：${error.message}`); }
+      reference.artifactPaths = unique([...childStubs, ...stubs, ...netlists]);
+      try {
+        let foundNetlist = null;
+        for (const candidateNetlistPath of netlists) {
+          if (await isFile(candidateNetlistPath)) { foundNetlist = candidateNetlistPath; break; }
+        }
+        if (foundNetlist) {
+          reference.netlistPath = foundNetlist;
+          reference.netlistExistence = 'exists';
+        } else {
+          reference.netlistExistence = 'missing';
+        }
+      } catch (error) { warnings.push(`无法检查 IP 仿真网表候选路径 ${reference.netlistPath}：${error.message}`); }
     }
     seenReferences.set(identity, reference);
     ipReferences.push(reference);
@@ -1613,7 +1667,7 @@ async function loadProject(xprPath, options = {}) {
         try { exists = await isFile(candidate); } catch (error) { warnings.push(`无法检查 IP 声明：${error.message}`); }
         if (!exists) continue;
         if (!known.has(key(candidate))) {
-          files.push({ ...file, path: candidate, rawPath: candidate, type: 'Verilog IP Stub', exists: true, generated: true, origin: file.path });
+          files.push({ ...file, path: candidate, rawPath: candidate, type: ipStubType(candidate), exists: true, generated: true, origin: file.path });
           known.add(key(candidate));
         }
         break; // One declaration per IP; never index the matching simulation netlist.
@@ -1636,12 +1690,31 @@ async function loadProject(xprPath, options = {}) {
       existence: file.existence, netlistPath: null, netlistExistence: 'unknown', artifactPaths: [] };
     if (file.path) {
       const name = path.basename(file.path, path.extname(file.path));
-      reference.netlistPath = candidateNetlist(file.path, projectPath, designFileset);
-      reference.artifactPaths = unique([...candidateStubs(file.path, projectPath),
-        path.join(path.dirname(reference.netlistPath), `${name}_stub.v`), reference.netlistPath,
-        path.join(path.dirname(file.path), `${name}_sim_netlist.v`)]);
-      try { reference.netlistExistence = await isFile(reference.netlistPath) ? 'exists' : 'missing'; }
-      catch (error) { warnings.push(`无法检查 IP 仿真网表候选路径 ${reference.netlistPath}：${error.message}`); }
+      const netlistV = candidateNetlist(file.path, projectPath, designFileset);
+      const netlistDir = path.dirname(netlistV);
+      const netlistVhd = path.join(netlistDir, `${name}_sim_netlist.vhd`);
+      const xciDir = path.dirname(file.path);
+      reference.netlistPath = netlistV;
+      reference.artifactPaths = unique([
+        ...candidateStubs(file.path, projectPath),
+        path.join(netlistDir, `${name}_stub.v`),
+        path.join(netlistDir, `${name}_stub.vhd`),
+        netlistV,
+        netlistVhd,
+        path.join(xciDir, `${name}_sim_netlist.v`),
+        path.join(xciDir, `${name}_sim_netlist.vhd`),
+      ]);
+      try {
+        if (await isFile(netlistV)) {
+          reference.netlistPath = netlistV;
+          reference.netlistExistence = 'exists';
+        } else if (await isFile(netlistVhd)) {
+          reference.netlistPath = netlistVhd;
+          reference.netlistExistence = 'exists';
+        } else {
+          reference.netlistExistence = 'missing';
+        }
+      } catch (error) { warnings.push(`无法检查 IP 仿真网表候选路径 ${reference.netlistPath}：${error.message}`); }
     }
     seenReferences.set(identity, reference);
     ipReferences.push(reference);
@@ -1714,7 +1787,7 @@ function filelist(project, baseDirectory, options = {}) {
     `// Exported at (ISO 8601 with timezone): ${comment(options.exportedAt || new Date().toISOString())}`,
     `// Selected filesets: ${comment(project.selectedFilesets?.join(', '))}`,
     `// Top: ${comment(options.top || project.top)}`,
-    `// Scope: enabled, selected, existing Verilog/SystemVerilog sources and headers; simulation indexing ${project.includeSimulation ? 'included' : 'excluded'}.`,
+    `// Scope: enabled, selected, existing Verilog/SystemVerilog/VHDL sources and headers; simulation indexing ${project.includeSimulation ? 'included' : 'excluded'}.`,
     '// IP stubs and matching simulation netlists are excluded from active paths; XCI/netlist references below are comments only.',
     '// Candidate netlist paths are inferred from XPR layout; existence does not establish generation, usage or compile order.',
     `// Counts: active source paths ${sources.length}; XCI references ${references.length}.`,

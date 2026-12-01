@@ -13,7 +13,10 @@ const {LintView} = require('./lint-view');
 const {CandidatePages} = require('./candidates');
 const key = p => process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
 const slash = p => p.replace(/\\/g, '/');
-const selector = [{scheme:'file',pattern:'**/*.{v,sv,vh,svh}'}];
+const isVhdl = p => /\.vhdl?$/i.test(p || '');
+const isVhdlMod = m => Boolean(m && (m.vhdl || isVhdl(m.path)));
+const sameModName = (a, b, vhdl) => vhdl ? String(a || '').toLowerCase() === String(b || '').toLowerCase() : a === b;
+const selector = [{scheme:'file',pattern:'**/*.{v,sv,vh,svh,vhd,vhdl}'}];
 let active;
 
 class Workbench {
@@ -77,6 +80,7 @@ class Workbench {
       {dispose:()=>this.dispose()});
   }
   config() { return vscode.workspace.getConfiguration('fpgaWorkbench'); }
+  hasVhdlProject() { return Boolean(this.project?.sourceFiles?.some(isVhdl)); }
   clearTimers() {
     clearTimeout(this.refreshTimer); this.refreshTimer = undefined;
     clearTimeout(this.treeTimer); this.treeTimer = undefined;
@@ -205,7 +209,11 @@ class Workbench {
         if(!current()) return false;
         this.fireTreeChange();
         for(const warning of project.warnings) this.output.appendLine(warning);
-        try {await this.backend.start({context:this.context,project:{...project,top:top || project.top},output:this.output,texts,onChange:()=>{if(current())this.refreshStatus();}});}
+        const effectiveTop = top || project.top;
+        const mods = index.modules();
+        const vhdlOnlyTop = effectiveTop && mods.some(m=>isVhdlMod(m) && sameModName(m.name,effectiveTop,true))
+          && !mods.some(m=>!isVhdlMod(m) && m.name===effectiveTop);
+        try {await this.backend.start({context:this.context,project:{...project,top:vhdlOnlyTop ? undefined : effectiveTop},output:this.output,texts,onChange:()=>{if(current())this.refreshStatus();}});}
         catch(err) {if(current())this.output.appendLine(`语义服务未就绪，使用结构索引：${err.message}`);}
         if(!current()) {await this.backend.stop();return false;}
         if(cfg.get('watchFiles')) this.installWatchers();
@@ -267,7 +275,8 @@ class Workbench {
     if(!this.project) return;
     const semantic = this.backend.running;
     const counts=this.backend.diagnosticsCounts || {errors:0,warnings:0};
-    this.status.text = `$(circuit-board) ${this.project.name} · ${semantic ? 'slang' : '结构索引'}`;
+    const backendLabel = semantic ? 'slang' : (this.backend.status === '结构索引 (VHDL)' ? '结构索引 (VHDL)' : '结构索引');
+    this.status.text = `$(circuit-board) ${this.project.name} · ${backendLabel}`;
     this.status.tooltip = `${this.project.path}\n${this.project.sourceFiles.length} 个源文件；${this.project.warnings.length} 条提示\n点击查看路径和索引状态`;
     this.hierView.description = semantic ? (counts.errors ? '语义层级 · 存在解析诊断' : '语义层级') : '结构层级（未展开条件）';
     this.fileView.description = `${this.project.sourceFiles.length} 个源文件`;
@@ -319,7 +328,7 @@ class Workbench {
         if(!watchedKeys.has(fileKey) && !/\.(vh|svh)$/i.test(uri.fsPath)) return;
         ++this.sourceRevision;
         this.backend.changed(uri,type);
-        if(type !== 2 || configKeys.has(fileKey) || !/\.(v|sv|vh|svh)$/i.test(uri.fsPath)) {
+        if(type !== 2 || configKeys.has(fileKey) || !/\.(v|sv|vh|svh|vhd|vhdl)$/i.test(uri.fsPath)) {
           this.scheduleRefresh();
           return;
         }
@@ -416,44 +425,106 @@ class Workbench {
     if(!node && this.hierRoots) return this.hierRoots;
     if(node && node._childrenMode === cacheMode && node._children) return node._children;
     const revision=this.revision;
-    if(this.backend.running) {
+    const mods = this.index.modules();
+    const hasVhdl = this.hasVhdlProject();
+    const isCalled = mod => mods.some(caller => caller.instances.some(inst =>
+      [inst, ...(inst.variants || [])].some(i=>sameModName(mod.name,i.type,isVhdlMod(mod) || isVhdlMod(caller)))
+    ));
+    const top = this.top || this.project.top;
+    const vhdlRootOnly = hasVhdl && !node && (top
+      ? (mods.some(m=>isVhdlMod(m) && sameModName(m.name,top,true)) && !mods.some(m=>!isVhdlMod(m) && m.name===top))
+      : (mods.some(m=>isVhdlMod(m) && !isCalled(m)) && !mods.some(m=>!isVhdlMod(m) && !isCalled(m))));
+    if(this.backend.running && !node?.module && !vhdlRootOnly) {
       try {
         const raw = await this.backend.hierarchy(node?.hierPath || '');
         if(!this.isCurrent(revision))return [];
-        if(raw?.length || node) {
+        const scopeItems = (raw || []).filter(x=>['Instance','Scope','ScopeArray','GenerateBlock','GenerateBlockArray','InstanceArray'].includes(x.kind));
+        const selfVhdl = hasVhdl && node?.declName && !scopeItems.length && !mods.some(m=>!isVhdlMod(m) && m.name===node.declName)
+          ? mods.find(m=>isVhdlMod(m) && sameModName(m.name,node.declName,true))
+          : undefined;
+        if(selfVhdl) {
+          node.module = selfVhdl;
+          node.ancestors ||= [`${selfVhdl.path}:${selfVhdl.start}`];
+          node.lineage ||= node.hierPath || `${selfVhdl.path}:${selfVhdl.start}`;
+        } else if(raw?.length || node) {
           const seen = new Set();
-          const items = (raw || []).filter(x=>['Instance','Scope','GenerateBlock','GenerateBlockArray','InstanceArray'].includes(x.kind)).map((x,idx)=>{
+          const parentVMod = node?.sourceModule || (hasVhdl && node?.declName
+            ? mods.find(m=>!isVhdlMod(m) && m.name===node.declName) : undefined);
+          const scopeLoc = node?.instLoc;
+          const scopeText = parentVMod && scopeLoc?.uri && key(vscode.Uri.parse(scopeLoc.uri).fsPath) === key(parentVMod.path)
+            ? this.texts.get(key(parentVMod.path)) : undefined;
+          const blockStart = scopeText !== undefined && node.kind === 'Scope' ? this.offset(scopeText,scopeLoc.range.start) : undefined;
+          const items = scopeItems.map((x,idx)=>{
             const seg = x.instName || x.declName || x.kind;
             const hierPath = node?.hierPath ? `${node.hierPath}${seg.startsWith('[') ? '' : '.'}${seg}` : seg;
             let id = `slang:${hierPath}`;
             if(seen.has(id)) id = `${id}#${idx}`;
             seen.add(id);
-            return this.node(seg,{id,parent:node,_cacheMode:cacheMode,children:x.hasChildren !== false,description:x.declName || x.kind,icon:x.kind==='Instance'?'symbol-module':'symbol-namespace',hierPath,instName:x.instName,declName:x.declName,instLoc:x.instLoc,declLoc:x.declLoc,command:{command:'fpgaWorkbench.openHierarchy',title:'打开模块',arguments:[hierPath,id]}});
+            if(hasVhdl && x.kind === 'Instance' && !mods.some(m=>!isVhdlMod(m) && m.name===x.declName)) {
+              const vhdlMod = mods.find(m=>isVhdlMod(m) && sameModName(m.name,x.declName,true));
+              if(vhdlMod) {
+                const matchedInst = parentVMod?.instances.find(i=>i.enclosingBlockStart===blockStart && i.name===x.instName && sameModName(i.type,x.declName,true));
+                return this.node(seg,{id,parent:node,_cacheMode:cacheMode,kind:x.kind,module:vhdlMod,ancestors:[`${vhdlMod.path}:${vhdlMod.start}`],lineage:hierPath,children:vhdlMod.instances.length > 0,description:x.declName || vhdlMod.name,icon:'symbol-module',hierPath,instName:x.instName,instType:x.declName,declName:vhdlMod.name,instLoc:x.instLoc,declLoc:x.declLoc,...(matchedInst ? {instStart:matchedInst.start,parentModulePath:parentVMod.path} : {}),command:{command:'fpgaWorkbench.openLocation',title:'打开模块',arguments:[vhdlMod,id]}});
+              }
+            }
+            const hasVhdlChild = hasVhdl && x.kind === 'Instance' && mods.find(m=>!isVhdlMod(m) && m.name===x.declName)?.instances.some(inst=>
+              !mods.some(m=>!isVhdlMod(m) && m.name===inst.type) && mods.some(m=>isVhdlMod(m) && sameModName(m.name,inst.type,true))
+            );
+            return this.node(seg,{id,parent:node,_cacheMode:cacheMode,kind:x.kind,sourceModule:x.kind==='Instance' ? undefined : parentVMod,children:x.hasChildren !== false || Boolean(hasVhdlChild) || (x.kind==='Scope' && hasVhdl),description:x.declName || x.kind,icon:x.kind==='Instance'?'symbol-module':'symbol-namespace',hierPath,instName:x.instName,declName:x.declName,instLoc:x.instLoc,declLoc:x.declLoc,command:{command:'fpgaWorkbench.openHierarchy',title:'打开模块',arguments:[hierPath,id]}});
           });
+          if(hasVhdl && node?.hierPath && parentVMod && (node.kind === 'Instance' || blockStart !== undefined)) {
+            for(const inst of this.index.instancesInVerilogBlock(parentVMod.path,parentVMod.start,blockStart)) {
+              if(items.some(it=>it.instName===inst.name) || mods.some(m=>!isVhdlMod(m) && m.name===inst.type)) continue;
+              const vhdlMod = mods.find(m=>isVhdlMod(m) && sameModName(m.name,inst.type,true));
+              if(!vhdlMod) continue;
+              const hierPath = `${node.hierPath}.${inst.name}`;
+              let id = `slang:${hierPath}`;
+              if(seen.has(id)) id = `${id}#vhdl${inst.start}`;
+              seen.add(id);
+              items.push(this.node(inst.name,{id,parent:node,_cacheMode:cacheMode,kind:'Instance',module:vhdlMod,ancestors:[`${vhdlMod.path}:${vhdlMod.start}`],lineage:hierPath,children:vhdlMod.instances.length > 0,description:vhdlMod.name,icon:'symbol-module',hierPath,instName:inst.name,instType:inst.type,instStart:inst.start,parentModulePath:parentVMod.path,declName:vhdlMod.name,command:{command:'fpgaWorkbench.openLocation',title:'打开模块',arguments:[vhdlMod,id]}}));
+            }
+          }
           if(node) { node._childrenMode = cacheMode; node._children = items; }
           else this.hierRoots = items;
           return items;
         }
       } catch(e) {if(!this.isCurrent(revision))return [];this.output.appendLine(`层级暂不可用: ${e.message}`);}
     }
-    const mods = this.index.modules();
     if(!node) {
-      const top=this.top || this.project.top;
-      const roots=mods.filter(m=>m.name===top);
-      const called=new Set(mods.flatMap(m=>m.instances.map(i=>i.type)));
-      const items = (roots.length?roots:mods.filter(m=>!called.has(m.name))).map(m=>this.moduleNode(m,[],m.name,undefined,`${m.path}:${m.start}`,cacheMode));
+      const roots=mods.filter(m=>sameModName(m.name,top,isVhdlMod(m)));
+      const items = (roots.length?roots:mods.filter(m=>!isCalled(m))).map(m=>this.moduleNode(m,[],m.name,undefined,`${m.path}:${m.start}`,cacheMode));
       this.hierRoots = items;
       return items;
     }
     if(!node.module) return [];
-    const items = node.module.instances.flatMap(inst=> {
-      const targets=mods.filter(m=>m.name===inst.type);
-      if(!targets.length) {
-        const lineage = `${node.lineage}->inst:${inst.start}:${inst.name}`;
+    const instances = node.scopedInstances || node.module.instances.filter(inst =>
+      !node.architecture || !inst.parentArchitecture || inst.parentArchitecture === node.architecture);
+    const groups = new Map();
+    const depth = node.scopeDepth || 0;
+    const items = instances.flatMap(source=> {
+      const variant = node.configuration && source.variants?.find(v => v.parentConfiguration === node.configuration);
+      const inst = variant ? { ...source, ...variant } : source;
+      const instParentPath = inst.path || node.module.path;
+      const scope = inst.hierarchyScopes?.[depth];
+      if(scope) {
+        const lineage = `${node.lineage}->scope:${instParentPath}:${scope.start}`;
+        const group = groups.get(lineage);
+        if(group) { group.scopedInstances.push(inst); return []; }
         const id = `builtin:${lineage}`;
-        return [this.node(inst.name,{id,parent:node,lineage,_cacheMode:cacheMode,instName:inst.name,instType:inst.type,instStart:inst.start,parentModulePath:node.module.path,description:`${inst.type} · 外部/IP 未解析`,icon:'question',command:{command:'fpgaWorkbench.openLocation',title:'打开实例',arguments:[{path:node.module.path,start:inst.start,end:inst.end},id]}})];
+        const child = this.node(scope.name,{id,parent:node,lineage,_cacheMode:cacheMode,children:true,
+          module:node.module,ancestors:node.ancestors,scopeDepth:depth+1,scopedInstances:[inst],description:scope.kind,
+          icon:'symbol-namespace',command:{command:'fpgaWorkbench.openLocation',title:'打开作用域',
+            arguments:[{path:instParentPath,start:scope.start,end:scope.start+scope.name.length},id]}});
+        groups.set(lineage,child);
+        return [child];
       }
-      return targets.map(m=>this.moduleNode(m,node.ancestors,`${inst.name} : ${m.name}`,node,`${node.lineage}->inst:${inst.start}->${m.path}:${m.start}`,cacheMode,{instName:inst.name,instType:inst.type,instStart:inst.start,parentModulePath:node.module.path}));
+      const targets=mods.filter(m=>sameModName(m.name,inst.type,isVhdlMod(m) || isVhdlMod(node.module)));
+      if(!targets.length) {
+        const lineage = `${node.lineage}->inst:${instParentPath}:${inst.start}:${inst.name}`;
+        const id = `builtin:${lineage}`;
+        return [this.node(inst.name,{id,parent:node,lineage,_cacheMode:cacheMode,instName:inst.name,instType:inst.type,instStart:inst.start,parentModulePath:instParentPath,description:`${inst.type} · 外部/IP 未解析`,icon:'question',command:{command:'fpgaWorkbench.openLocation',title:'打开实例',arguments:[{path:instParentPath,start:inst.start,end:inst.end},id]}})];
+      }
+      return targets.map(m=>this.moduleNode(m,node.ancestors,`${inst.name} : ${m.name}`,node,`${node.lineage}->inst:${instParentPath}:${inst.start}->${m.path}:${m.start}`,cacheMode,{instName:inst.name,instType:inst.type,instStart:inst.start,parentModulePath:instParentPath,architecture:inst.architecture,configuration:inst.configuration}));
     });
     node._childrenMode = cacheMode; node._children = items;
     return items;
@@ -461,7 +532,7 @@ class Workbench {
   moduleNode(m,ancestors,label,parent,lineage,cacheMode,extra={}) {
     const id=`${m.path}:${m.start}`;const cyclic=ancestors.includes(id);
     const nodeId=`builtin:${lineage}`;
-    return this.node(label,{...extra,id:nodeId,parent,lineage,_cacheMode:cacheMode,module:m,ancestors:[...ancestors,id],children:!cyclic && m.instances.length>0,description:cyclic?'递归引用':path.basename(m.path),icon:'symbol-module',command:{command:'fpgaWorkbench.openLocation',title:'打开模块',arguments:[m,nodeId]}});
+    return this.node(label,{...extra,id:nodeId,parent,lineage,_cacheMode:cacheMode,module:m,ancestors:[...ancestors,id],children:!cyclic && m.instances.some(inst=>!extra.architecture || !inst.parentArchitecture || extra.architecture===inst.parentArchitecture),description:cyclic?'递归引用':path.basename(m.path),icon:'symbol-module',command:{command:'fpgaWorkbench.openLocation',title:'打开模块',arguments:[m,nodeId]}});
   }
   scheduleHierarchySync(editor=vscode.window.activeTextEditor) {
     clearTimeout(this.selectionTimer);
@@ -489,12 +560,42 @@ class Workbench {
   async findHierarchyNode(target, revision, editorText) {
     const roots = await this.hierChildren(undefined);
     if(!roots?.length || !this.isCurrent(revision)) return undefined;
+    const sourcePath = target.instancePath || target.parentPath;
+    const sameInstance = n => Boolean(n?.parentModulePath && sourcePath && key(n.parentModulePath) === key(sourcePath) && n.instStart === target.start);
+    const matchesArch = n => !target.architecture || !n.architecture || n.architecture === target.architecture;
+    if(isVhdl(sourcePath || target.path)) {
+      // Slang may know other instances of the same Verilog leaf. Only the VHDL
+      // source file and position identify this occurrence in a split architecture.
+      const match = n => target.kind === 'instance' ? sameInstance(n)
+        : n?.module && !n.scopedInstances && key(n.module.path) === key(target.path) &&
+          n.module.start === target.start && matchesArch(n);
+      if(this.selectedHierNode?._cacheMode === this.hierCacheMode && match(this.selectedHierNode)) return this.selectedHierNode;
+      const queue = [...roots], visited = new Set();
+      for(let i=0;i<queue.length;i++) {
+        const node = queue[i];
+        if(match(node)) return node;
+        if(node.collapsibleState === vscode.TreeItemCollapsibleState.None) continue;
+        const id = node.module && !node.scopedInstances
+          ? JSON.stringify([node.module.path,node.module.start,node.architecture,node.configuration]) : node.id;
+        if(visited.has(id)) continue;
+        visited.add(id);
+        queue.push(...await this.hierChildren(node));
+        if(!this.isCurrent(revision)) return;
+      }
+      return;
+    }
     const stripIdx = s => (s || '').replace(/\[.*$/,'');
+    const mods = this.index.modules();
+    const vhdlTarget = isVhdl(target.path || target.parentPath || '')
+      || mods.some(m=>isVhdlMod(m) && (sameModName(m.name,target.moduleName,true) || (target.parentModule && sameModName(m.name,target.parentModule,true))));
     if(roots[0].hierPath !== undefined) {
       if(target.kind === 'instance') {
+        if(this.selectedHierNode?._cacheMode === this.hierCacheMode && sameInstance(this.selectedHierNode)) {
+          return this.selectedHierNode;
+        }
         const paths = (await this.backend.instancePaths?.(target.moduleName)) || [];
         if(!this.isCurrent(revision)) return undefined;
-        let candidates = paths.filter(p=>stripIdx(p.split('.').at(-1)) === target.instName);
+        let candidates = paths.filter(p=>sameModName(stripIdx(p.split('.').at(-1)),target.instName,vhdlTarget));
         if(candidates.length > 1) {
           const parentPaths = (await this.backend.instancePaths?.(target.parentModule)) || [];
           const scoped = candidates.filter(p=>parentPaths.some(pp=>p.startsWith(`${pp}.`) || p.startsWith(`${pp}[`)));
@@ -514,21 +615,35 @@ class Workbench {
           const parentNode = await this.walkHierPath(pp,revision);
           if(!parentNode) continue;
           const children = await this.hierChildren(parentNode);
-          const found = children.find(c=>stripIdx(c.instName) === target.instName);
+          const found = children.find(sameInstance)
+            || children.find(c=>c.instStart === undefined && sameModName(stripIdx(c.instName),target.instName,vhdlTarget || isVhdlMod(c.module)));
           if(found) return found;
         }
         const queue = [...roots];
         let visited = 0;
-        while(queue.length && visited++ < 200) {
+        while(queue.length && visited++ < 300) {
           const node = queue.shift();
-          if(stripIdx(node.instName) === target.instName && (!node.parent?.declName || node.parent.declName === target.parentModule)) return node;
+          if(node.module && target.parentPath && key(node.module.path) === key(target.parentPath) && (target.parentStart === undefined || node.module.start === target.parentStart)) {
+            const children = await this.hierChildren(node);
+            if(!this.isCurrent(revision)) return undefined;
+            const found = children.find(sameInstance)
+              || children.find(c=>c.instStart === undefined && sameModName(stripIdx(c.instName),target.instName,vhdlTarget || isVhdlMod(node.module) || isVhdlMod(c.module)));
+            if(found) return found;
+          }
+          const parentDecl = node.parent?.declName || node.parent?.module?.name;
+          const vhdlCmp = vhdlTarget || isVhdlMod(node.module) || isVhdlMod(node.parent?.module);
+          if(sameInstance(node)) return node;
+          if(node.instStart === undefined && sameModName(stripIdx(node.instName),target.instName,vhdlCmp) && (!parentDecl || sameModName(parentDecl,target.parentModule,vhdlCmp))) return node;
           if(node.collapsibleState !== vscode.TreeItemCollapsibleState.None) queue.push(...(await this.hierChildren(node)));
           if(!this.isCurrent(revision)) return undefined;
         }
         return undefined;
       }
-      if(this.selectedHierNode?._cacheMode === this.hierCacheMode && this.selectedHierNode.declName === target.moduleName) return this.selectedHierNode;
-      const rootMatch = roots.find(r=>r.declName === target.moduleName || r.instName === target.moduleName);
+      if(this.selectedHierNode?._cacheMode === this.hierCacheMode && matchesArch(this.selectedHierNode)) {
+        if(this.selectedHierNode.module && target.path && key(this.selectedHierNode.module.path) === key(target.path) && this.selectedHierNode.module.start === target.start) return this.selectedHierNode;
+        if(sameModName(this.selectedHierNode.declName || this.selectedHierNode.module?.name,target.moduleName,vhdlTarget || isVhdlMod(this.selectedHierNode.module))) return this.selectedHierNode;
+      }
+      const rootMatch = roots.find(r=>sameModName(r.declName,target.moduleName,vhdlTarget) || sameModName(r.instName,target.moduleName,vhdlTarget));
       if(rootMatch) return rootMatch;
       const paths = (await this.backend.instancePaths?.(target.moduleName)) || [];
       if(paths.length) {
@@ -536,41 +651,52 @@ class Workbench {
         if(walked) return walked;
       }
       const queue = [...roots];
-      let visited = 0;
-      while(queue.length && visited++ < 200) {
+      let visited = 0, nameFallback;
+      while(queue.length && visited++ < 300) {
         const node = queue.shift();
-        if(node.declName === target.moduleName) return node;
+        if(matchesArch(node) && node.module && target.path && key(node.module.path) === key(target.path) && node.module.start === target.start) return node;
+        if(sameModName(node.declName || node.module?.name,target.moduleName,vhdlTarget || isVhdlMod(node.module))) {
+          if(!node.module || !target.path) return node;
+          nameFallback ||= node;
+        }
         if(node.collapsibleState !== vscode.TreeItemCollapsibleState.None) queue.push(...(await this.hierChildren(node)));
         if(!this.isCurrent(revision)) return undefined;
       }
-      return undefined;
+      return nameFallback;
     }
     if(target.kind === 'instance') {
-      if(this.selectedHierNode?._cacheMode === this.hierCacheMode && this.selectedHierNode.parentModulePath && key(this.selectedHierNode.parentModulePath) === key(target.parentPath) && this.selectedHierNode.instStart === target.start) {
+      if(this.selectedHierNode?._cacheMode === this.hierCacheMode && sameInstance(this.selectedHierNode)) {
         return this.selectedHierNode;
       }
       const queue = [...roots];
-      let visited = 0;
+      let visited = 0, nameFallback;
       while(queue.length && visited++ < 300) {
         const node = queue.shift();
-        if(node.module && key(node.module.path) === key(target.parentPath) && node.module.start === target.parentStart) {
+        const exactParent = node.module && key(node.module.path) === key(target.parentPath) && node.module.start === target.parentStart;
+        const vhdlParent = !exactParent && node.module && isVhdlMod(node.module) && target.parentModule && sameModName(node.module.name,target.parentModule,true);
+        if(exactParent || vhdlParent) {
           const children = await this.hierChildren(node);
-          const found = children.find(c=>c.instStart === target.start) || children.find(c=>c.instName === target.instName);
-          if(found) return found;
+          const vhdlCmp = vhdlTarget || isVhdlMod(node.module);
+          const found = children.find(sameInstance) || children.find(c=>c.instStart === undefined && sameModName(c.instName,target.instName,vhdlCmp));
+          if(found) {
+            if(exactParent) return found;
+            nameFallback ||= found;
+          }
         }
         if(node.collapsibleState !== vscode.TreeItemCollapsibleState.None) queue.push(...(await this.hierChildren(node)));
       }
-      return undefined;
+      return nameFallback;
     }
-    if(this.selectedHierNode?._cacheMode === this.hierCacheMode && this.selectedHierNode.module && key(this.selectedHierNode.module.path) === key(target.path) && this.selectedHierNode.module.start === target.start) {
-      return this.selectedHierNode;
+    if(this.selectedHierNode?._cacheMode === this.hierCacheMode && this.selectedHierNode.module && matchesArch(this.selectedHierNode)) {
+      if(key(this.selectedHierNode.module.path) === key(target.path) && this.selectedHierNode.module.start === target.start) return this.selectedHierNode;
+      if(isVhdlMod(this.selectedHierNode.module) && sameModName(this.selectedHierNode.module.name,target.moduleName,true)) return this.selectedHierNode;
     }
     const queue = [...roots];
     let visited = 0, nameFallback;
     while(queue.length && visited++ < 300) {
       const node = queue.shift();
-      if(node.module && key(node.module.path) === key(target.path) && node.module.start === target.start) return node;
-      if(!nameFallback && node.module?.name === target.moduleName) nameFallback = node;
+      if(matchesArch(node) && node.module && key(node.module.path) === key(target.path) && node.module.start === target.start) return node;
+      if(!nameFallback && node.module && sameModName(node.module.name,target.moduleName,vhdlTarget || isVhdlMod(node.module))) nameFallback = node;
       if(node.collapsibleState !== vscode.TreeItemCollapsibleState.None) queue.push(...(await this.hierChildren(node)));
     }
     return nameFallback;
@@ -642,6 +768,8 @@ class Workbench {
     const revision=this.revision,text=doc.getText();
     this.flushDirtyDocuments(doc);
     const sources=this.sourceRevision;
+    const semantic=this.backend.running && !isVhdl(doc.uri.fsPath);
+    const hasVhdl=this.hasVhdlProject();
     const current=()=>this.isCurrent(revision) && this.sourceRevision===sources && !token?.isCancellationRequested && doc.getText()===text;
     const locals=await this.definitionTargets(doc,pos,token);
     if(!current())return [];
@@ -654,7 +782,7 @@ class Workbench {
         if(parsed.length===1 && parsed[0].kind==='parameter' && source!==undefined && range &&
           key(uri.fsPath)===key(parsed[0].path) && this.offset(source,range.start)===parsed[0].start) {
           const refs=await this.references(doc,pos,true,token);
-          if(this.backend.running && current()) {
+          if(semantic && !isVhdl(uri.fsPath) && current()) {
             const owner=this.index.modules().find(mod=>key(mod.path)===key(parsed[0].path) && parsed[0].start>=mod.bodyStart && parsed[0].end<=mod.bodyEnd);
             if(owner) {
               try {
@@ -671,14 +799,18 @@ class Workbench {
     }
     const matching=items=>this.uniqueLocations((items || []).filter(item=> {
       const uri=item.targetUri || item.uri,range=item.targetSelectionRange || item.range || item.targetRange;
-      return uri?.scheme==='file' && range && key(uri.fsPath)===key(query.declaration.path)
-        && this.offset(text,range.start)===query.declaration.start && this.offset(text,range.end)===query.declaration.end;
+      if(uri?.scheme!=='file' || !range || key(uri.fsPath)!==key(query.declaration.path))return false;
+      const itemText=key(uri.fsPath)===key(doc.uri.fsPath) ? text : (this.texts.get(key(uri.fsPath)) ?? text);
+      return this.offset(itemText,range.start)===query.declaration.start && this.offset(itemText,range.end)===query.declaration.end;
     }));
     const signalLocals=matching(locals);
     if(signalLocals.length!==1)return locals;
-    const parents=this.index.parentConnections(query.declaration.path,query.declaration.start,{target:'port'});
+    const parents=this.index.parentConnections(query.declaration.path,query.declaration.start,{target:'port',includeVhdlGenerate:true});
     const results=[...signalLocals];
-    if(this.backend.running) {
+    if(semantic && hasVhdl && parents) {
+      results.push(...parents.connections.filter(item=>isVhdl(item.path)).map(item=>this.location(item)));
+    }
+    if(semantic) {
       try {
         // Declaration lookup is intentionally local even for inactive source.
         // Extra signal uses must still be confirmed by the semantic service.
@@ -686,7 +818,7 @@ class Workbench {
         if(atDeclaration?.declaration.kind==='port') {
           const confirmed=await this.backend.definitions(doc,pos,token);
           if(!current())return [];
-          if(matching(confirmed).length!==1)return signalLocals;
+          if(matching(confirmed).length!==1)return this.uniqueLocations(results);
         }
         const references=await this.backend.references(doc,pos,false,token);
         if(!current())return [];
@@ -702,7 +834,7 @@ class Workbench {
           results.push(...(connections || []));
         }
       } catch(e) {if(current())this.output.appendLine(`信号导航：${e.message}`);}
-    } else if(query.certain) {
+    } else if(query.certain || isVhdl(doc.uri.fsPath)) {
       results.push(...query.references.map(item=>this.location(item)));
       if(parents?.declaration.kind==='port')results.push(...parents.connections.map(item=>this.location(item)));
     }
@@ -715,19 +847,28 @@ class Workbench {
     this.flushDirtyDocuments(doc);
     const sources=this.sourceRevision;
     const current=()=>this.isCurrent(revision) && this.sourceRevision===sources && !token?.isCancellationRequested && doc.getText()===text;
-    const parents=this.index.parentConnections(doc.uri.fsPath,doc.offsetAt(pos));
+    const parents=this.index.parentConnections(doc.uri.fsPath,doc.offsetAt(pos),{includeVhdlGenerate:true});
     // A port declaration is also a useful local preview target. Do not replace
     // it with its callers; parent-side connections belong to the peek list.
     if(parents && (parents.declaration.kind==='port' || options.localOnly))return [this.location(parents.declaration)];
-    if(this.backend.running) {
+    if(this.backend.running && !isVhdl(doc.uri.fsPath)) {
+      const hasVhdl=this.hasVhdlProject();
       try {
         if(parents) {
           const results=await this.backend.parentConnections(doc,pos,parents,token);
           if(!current())return [];
-          if(results?.length)return results;
+          const vhdlParents=hasVhdl ? (parents.connections || []).filter(c=>isVhdl(c.path)).map(l=>this.location(l)) : [];
+          const merged=this.uniqueLocations([...(results || []),...vhdlParents]);
+          if(merged.length)return merged;
         }
         const results=await this.backend.definitions(doc,pos,token);
-        return current() ? results || [] : [];
+        if(!current())return [];
+        if(results?.length)return results;
+        if(hasVhdl) {
+          const vhdlDefs=this.index.definitions(doc.uri.fsPath,doc.offsetAt(pos)).filter(l=>isVhdl(l.path)).map(l=>this.location(l));
+          if(vhdlDefs.length)return vhdlDefs;
+        }
+        return [];
       }
       catch(e) {if(this.isCurrent(revision))this.output.appendLine(`定义查询：${e.message}`);return [];}
     }
@@ -739,6 +880,7 @@ class Workbench {
     const revision=this.revision,text=doc.getText();
     this.flushDirtyDocuments(doc);
     const sources=this.sourceRevision;
+    const hasVhdl=this.hasVhdlProject();
     const current=()=>this.isCurrent(revision) && this.sourceRevision===sources && !token?.isCancellationRequested && doc.getText()===text;
     const locals=await this.definitionTargets(doc,pos,token,{localOnly:true});
     if(!current())return [];
@@ -751,7 +893,7 @@ class Workbench {
       if(!query || query.declaration.kind!=='port')continue;
       const identity=`${key(uri.fsPath)}:${query.declaration.start}`;
       if(seen.has(identity))continue;seen.add(identity);
-      if(this.backend.running) {
+      if(this.backend.running && !isVhdl(uri.fsPath)) {
         try {
           const opened=vscode.workspace.textDocuments.find(item=>item.uri.scheme==='file' && key(item.uri.fsPath)===key(uri.fsPath));
           const document=opened || {uri,getText:()=>source};
@@ -759,9 +901,13 @@ class Workbench {
           if(!current())return [];
           if(this.texts.get(key(uri.fsPath))!==source)return [];
           results.push(...(parents || []));
+          if(hasVhdl) {
+            const vhdlParents=this.index.parentConnections(uri.fsPath,query.declaration.start,{target:'expression',includeVhdlGenerate:true});
+            results.push(...(vhdlParents?.connections || []).filter(item=>isVhdl(item.path)).map(item=>this.location(item)));
+          }
         } catch(e) {if(current())this.output.appendLine(`连接速览：${e.message}`);}
       } else {
-        const parents=this.index.parentConnections(uri.fsPath,query.declaration.start,{target:'expression'});
+        const parents=this.index.parentConnections(uri.fsPath,query.declaration.start,{target:'expression',includeVhdlGenerate:true});
         results.push(...(parents?.connections || []).map(item=>this.location(item)));
       }
     }
@@ -772,8 +918,20 @@ class Workbench {
     if(!this.members.has(key(doc.uri.fsPath))) return [];
     const revision=this.revision;
     this.flushDirtyDocuments(doc);
-    if(this.backend.running) {
-      try {const results=await this.backend.references(doc,pos,includeDeclaration,token);return this.isCurrent(revision) ? results || [] : [];}
+    if(this.backend.running && !isVhdl(doc.uri.fsPath)) {
+      try {
+        const results=await this.backend.references(doc,pos,includeDeclaration,token);
+        if(!this.isCurrent(revision)) return [];
+        const items=results || [];
+        if(this.hasVhdlProject()) {
+          const offset=doc.offsetAt(pos);
+          const vhdlTarget=this.index.definitions(doc.uri.fsPath,offset).some(l=>isVhdl(l.path));
+          const vhdlRefs=this.index.references(doc.uri.fsPath,offset,includeDeclaration)
+            .filter(l=>vhdlTarget || isVhdl(l.path)).map(l=>this.location(l));
+          return vhdlRefs.length ? this.uniqueLocations([...items,...vhdlRefs]) : items;
+        }
+        return items;
+      }
       catch(e) {if(this.isCurrent(revision))this.output.appendLine(`引用查询：${e.message}`);return [];}
     }
     return this.index.references(doc.uri.fsPath,doc.offsetAt(pos),includeDeclaration).map(l=>this.location(l));
@@ -784,7 +942,7 @@ class Workbench {
     const text=this.texts.get(key(doc.uri.fsPath));
     // Native Sticky Scroll needs the whole module body, while symbol selection
     // should still reveal only its name. No editor setting is changed here.
-    return this.index.modules().filter(m=>key(m.path)===key(doc.uri.fsPath)).map(m=>new vscode.DocumentSymbol(m.name,'',vscode.SymbolKind.Module,
+    return this.index.documentUnits(doc.uri.fsPath).map(m=>new vscode.DocumentSymbol(m.name,m.detail || '',vscode.SymbolKind.Module,
       new vscode.Range(this.position(text,m.bodyStart),this.position(text,m.bodyEnd)),
       new vscode.Range(this.position(text,m.start),this.position(text,m.end))));
   }

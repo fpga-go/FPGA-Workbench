@@ -235,9 +235,13 @@ class SlangBackend {
     this.output = output;
     this.project = project;
     this.onChange = onChange;
-    this.sourceSet = new Set(project.sourceFiles.map(canonical));
+    this.sourceSet = new Set((project.sourceFiles || []).map(canonical));
     const settings = vscode.workspace.getConfiguration('fpgaWorkbench');
     if (settings.get('backend', 'auto') === 'builtin') { this.status = 'disabled'; return false; }
+    if (project.sourceFiles?.length && project.sourceFiles.every(file => /\.vhdl?$/i.test(file))) {
+      this.status = '结构索引 (VHDL)';
+      return false;
+    }
     this.encoding = settings.get('sourceEncoding', 'auto');
     const configured = settings.get('slangPath', '');
     const executable = configured || path.join(context.extensionPath, 'vendor', 'slang', process.platform === 'win32' ? 'slang-server.exe' : 'slang-server');
@@ -297,6 +301,7 @@ class SlangBackend {
       // didOpen provides decoded text for legacy GBK files without rewriting them.
       // Reuse texts already decoded by Workbench.load() to avoid duplicate disk I/O.
       for (const file of project.sourceFiles) {
+        if (!hdl(file)) continue;
         const fileKey = canonical(file);
         const open = openByKey.get(fileKey);
         if (open) this.syncDocument(open);
@@ -499,7 +504,7 @@ class SlangBackend {
     catch (error) { this.log(error.message); }
   }
   async changed(uri, type = 2) {
-    if (!this.running) return;
+    if (!this.running || !hdl(uri.fsPath)) return;
     const client = this.client;
     try {
       const open = this.vscode.workspace.textDocuments.find(document => document.uri.toString() === uri.toString());
