@@ -226,11 +226,11 @@ function harness(t, liveStorage) {
   return h;
 }
 
-test('manifest and vhdl-language-configuration wire .vhd and .vhdl without adding bundled TextMate grammars', () => {
+test('manifest wires both VHDL extensions to the editor configuration and native TextMate grammar', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   assert.ok(manifest.keywords.includes('VHDL'));
   assert.ok(manifest.activationEvents.includes('onLanguage:vhdl'));
-  assert.equal(manifest.contributes.grammars.length, 2, 'contributes.grammars must keep length 2');
+  assert.equal(manifest.contributes.grammars.find(entry => entry.language === 'vhdl')?.scopeName, 'source.vhdl');
 
   const vhdlLang = manifest.contributes.languages.find(lang => lang.id === 'vhdl');
   assert.ok(vhdlLang, 'vhdl language contribution exists');

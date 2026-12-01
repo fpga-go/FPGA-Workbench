@@ -1,0 +1,58 @@
+{
+  "name": "Physical Design Constraints",
+  "scopeName": "source.pdc",
+  "patterns": [
+    { "include": "source.tcl#script-boundaries" },
+    {
+      "name": "meta.command.io.pdc",
+      "begin": "(set_io|set_iobank|ldc_set_port)(?=[\\s;\\]}]|\\\\\\n)",
+      "beginCaptures": {
+        "1": { "name": "support.function.constraint.pdc" }
+      },
+      "end": "(?=[;\\]}\\n])",
+      "patterns": [
+        {
+          "name": "meta.braced.tcl",
+          "begin": "(?<=-iobuf)[ \\t]+(\\{)",
+          "beginCaptures": {
+            "1": { "name": "punctuation.section.braces.begin.tcl" }
+          },
+          "end": "\\}",
+          "endCaptures": {
+            "0": { "name": "punctuation.section.braces.end.tcl" }
+          },
+          "patterns": [
+            {
+              "match": "\\b(?:IO_TYPE|SLEWRATE|DRIVE|PULLMODE|HYSTERESIS|OPENDRAIN|DIFFRESISTOR|TERMINATION|VREF)(?=[ \\t]*=)",
+              "name": "entity.other.attribute-name.pdc"
+            },
+            {
+              "match": "(?i:LVCMOS(?:33|25|18|15|12)|LVTTL|LVDS|RSDS|PCI)(?=[\\s;\\]}]|\\\\\\n)",
+              "name": "constant.language.io-standard.pdc"
+            },
+            { "include": "source.tcl#braced-word" },
+            { "include": "source.tcl#identifier" }
+          ]
+        },
+        {
+          "match": "(?i:LVCMOS(?:33|25|18|15|12)|LVTTL|LVDS|RSDS|PCI)(?=[\\s;\\]}]|\\\\\\n)",
+          "name": "constant.language.io-standard.pdc"
+        },
+        { "include": "source.tcl#arguments" }
+      ]
+    },
+    {
+      "name": "meta.command.pdc",
+      "begin": "(?=[^\\s;\\]}])",
+      "end": "(?=[;\\]}\\n])",
+      "patterns": [
+        {
+          "match": "\\G(?:create_clock|create_generated_clock|set_input_delay|set_output_delay|set_clock_groups|set_false_path|set_max_delay|set_min_delay|set_multicycle_path|set_clock_uncertainty|set_clock_latency|set_case_analysis|set_disable_timing|set_load|set_driving_cell|get_ports|get_pins|get_nets|get_cells|get_clocks|all_inputs|all_outputs|all_clocks|all_registers|set_io|set_iobank|set_location|assign_local_clock|assign_global_clock|define_region|assign_region|assign_net_macros|ldc_set_location|ldc_set_port|ldc_set_sysconfig|ldc_create_group|ldc_set_vcc|ldc_set_attribute|ldc_create_vref|ldc_prohibit|ldc_create_region)(?=[\\s;\\]}]|\\\\\\n)",
+          "name": "support.function.constraint.pdc"
+        },
+        { "include": "source.tcl#command-head" },
+        { "include": "source.tcl#arguments" }
+      ]
+    }
+  ]
+}

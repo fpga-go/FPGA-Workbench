@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { pathToFileURL } = require('node:url');
-const { HdlIndex } = require('../src/indexer');
+const indexer = require('../src/indexer');
 
 const extensionSource = fs.readFileSync(path.join(__dirname, '../src/extension.js'), 'utf8');
 const timeout = { timeout: 4000 };
@@ -182,7 +182,10 @@ function harness(t) {
     vscode, 'node:path': path, 'node:fs/promises': { access: async () => {} },
     './xpr': { loadProject: async (...args) => { h.loadCalls.push(args[0]); return h.load(...args); }, filelist: (...args) => {h.filelistCalls.push(args); return '// synthetic filelist\n';} },
     './candidates': require('../src/candidates'),
-    './indexer': { HdlIndex }, './slang': { SlangBackend: Backend }, './encoding': { readSource: (...args) => h.read(...args) },
+    './indexer': { ...indexer, extractModuleTemplates(file, source) {
+      h.templateFiles?.push(file);
+      return indexer.extractModuleTemplates(file, source);
+    } }, './slang': { SlangBackend: Backend }, './encoding': { readSource: (...args) => h.read(...args) },
     './project-tree': require('../src/project-tree'),
     './highlighting': { HdlHighlighter: class { dispose() {} } },
     './lint-view': { LintView: class {
@@ -234,6 +237,203 @@ function assertClosed(h) {
   assert.equal(h.contexts.get('fpgaWorkbench.hasProject'), false);
   for (const name of ['project', 'fileset', 'top']) assert.equal(h.state.has(name), false, `${name} must not be restored`);
 }
+
+function templateDocument(h, file, text) {
+  const document = {
+    uri: h.vscode.Uri.file(file), getText: () => text,
+    offsetAt: position => h.app.offset(document.getText(), position)
+  };
+  h.vscode.workspace.textDocuments.push(document);
+  return document;
+}
+
+test('copy instantiation selects the entity under the cursor in interleaved architectures and honors a different explorer file', timeout, async t => {
+  const h = harness(t);
+  const { contributes } = require('../package.json');
+  for (const name of ['fpgaWorkbench.copyInstantiation', 'fpgaWorkbench.insertInstantiation']) {
+    assert.equal(typeof h.commands.get(name), 'function');
+    assert.ok(contributes.commands.some(item => item.command === name));
+    const item = contributes.menus['editor/context'].find(entry => entry.command === name);
+    assert.ok(item);
+    assert.doesNotMatch(item.when, /fpgaWorkbench\.(loaded|hasProject)/);
+    const pattern = item.when.match(/resourceExtname\s*=~\s*\/(.+?)\/([a-z]*)/);
+    assert.ok(pattern);
+    const allowed = new RegExp(pattern[1], pattern[2]);
+    for (const extension of ['.v', '.sv', '.vh', '.svh', '.vhd', '.vhdl', '.VHD']) assert.ok(allowed.test(extension));
+    assert.equal(allowed.test('.txt'), false);
+  }
+  const comments = contributes.configuration.properties['fpgaWorkbench.instantiation.portComments'];
+  assert.equal(comments.type, 'boolean');
+  assert.equal(comments.default, true);
+  const copy = h.commands.get('fpgaWorkbench.copyInstantiation');
+  const writes = [];
+  h.vscode.env = { clipboard: { writeText: async code => writes.push(code) } };
+  const text = [
+    'entity Lane is port (a : in bit); end Lane;',
+    'entity Gate is port (z : out bit); end Gate;',
+    'architecture rtl of laNE is begin end rtl;',
+    'package misc is end package;',
+    'architecture rtl of GATE is begin end rtl;'
+  ].join('\n');
+  const document = templateDocument(h, 'unit.vhdl', text);
+  const editor = { document, selection: {} };
+  h.vscode.window.activeTextEditor = editor;
+  for (const [word, name] of [['a : in','Lane'], ['z : out','Gate'], ['of laNE','Lane'], ['of GATE','Gate']]) {
+    editor.selection.active = h.app.position(text, text.indexOf(word));
+    assert.match(await copy(), new RegExp('entity work\\.' + name + '\\b'));
+    assert.equal(writes.at(-1).includes('${1:'), false);
+  }
+  editor.selection.active = h.app.position(text, text.indexOf('misc'));
+  let labels;
+  h.vscode.window.showQuickPick = async choices => { labels = Array.from(choices, c => c.label); };
+  assert.equal(await copy(), undefined);
+  assert.deepEqual(labels, ['Lane', 'Gate']);
+  assert.equal(writes.length, 4);
+  const other = templateDocument(h, 'elsewhere/unit.sv', 'module local_gate(input wire fresh_port); endmodule');
+  h.read = async () => { throw new Error('Open source must use editor text'); };
+  const copied = await copy({resourceUri:other.uri});
+  assert.match(copied, /local_gate\s+u_local_gate/);
+  assert.match(copied, /\.fresh_port/);
+  assert.match(copied, /\/\/\s*input\s+wire/);
+  assert.equal(writes.at(-1), copied);
+  assert.deepEqual(h.errors, []);
+});
+
+test('copy supports unopened files and returns plain text when clipboard APIs are absent', timeout, async t => {
+  const h = harness(t);
+  const copy = h.commands.get('fpgaWorkbench.copyInstantiation');
+  assert.equal(await copy(), undefined);
+  assert.match(h.logs.at(-1), /请先打开/);
+  const file = h.vscode.Uri.file('source.sv');
+  h.app.config = () => ({ get: (name, fallback) => name === 'sourceEncoding' ? 'gbk' : name === 'instantiation.portComments' ? false : fallback });
+  h.read = async (filePath, encoding) => {
+    assert.equal(filePath, file.fsPath);
+    assert.equal(encoding, 'gbk');
+    return 'module part(input clk); endmodule';
+  };
+  const result = await copy(file);
+  assert.match(result, /part\s+u_part/);
+  assert.doesNotMatch(result, /\/\/|\$\{1:/);
+  assert.ok(!h.logs.some(line => line.includes('已复制')));
+  h.read = async () => 'package other; endpackage';
+  assert.equal(await copy(file), undefined);
+  assert.match(h.logs.at(-1), /未找到/);
+  assert.deepEqual(h.errors, []);
+});
+
+test('standalone insert distinguishes case-sensitive modules and same-name files, uses latest source and editor indentation', timeout, async t => {
+  const h = harness(t);
+  const a = templateDocument(h, 'a/unit.sv', 'module leaf(input a); endmodule\nmodule Leaf(input z); endmodule');
+  const b = templateDocument(h, 'b/unit.sv', 'module leaf(input old_port); endmodule');
+  const target = templateDocument(h, 'Untitled-1', '    ');
+  target.uri.scheme = 'untitled';
+  target.languageId = 'vhdl';
+  const snippets = [];
+  const editor = {document:target, options:{insertSpaces:false}, insertSnippet:async snippet => { snippets.push(snippet.value); return true; }};
+  h.vscode.window.activeTextEditor = editor;
+  h.vscode.SnippetString = class { constructor(value) { this.value = value; } };
+  h.vscode.window.showQuickPick = async choices => {
+    assert.deepEqual(Array.from(choices, c => c.label), ['leaf', 'Leaf', 'leaf']);
+    assert.equal(choices[0].description, choices[2].description);
+    assert.notEqual(choices[0].detail, choices[2].detail);
+    b.getText = () => 'module leaf(input new_port); endmodule';
+    return choices.find(c => c.mod.path === b.uri.fsPath);
+  };
+  const insert = h.commands.get('fpgaWorkbench.insertInstantiation');
+  const code = await insert();
+  assert.equal(code, snippets[0]);
+  assert.match(code, /\$\{1:u_leaf\}\s*:\s*component leaf/);
+  assert.match(code, /^\t+new_port\s*=>/m);
+  assert.doesNotMatch(code, /old_port/);
+  delete h.vscode.SnippetString;
+  editor.options = {insertSpaces:true, tabSize:2};
+  h.vscode.window.showQuickPick = async choices => choices.find(c => c.mod.path === a.uri.fsPath && c.label === 'Leaf');
+  const plain = await insert();
+  assert.match(plain, /u_Leaf\s*:\s*component Leaf/);
+  assert.match(plain, /^ {4}z\s*=>/m);
+  assert.doesNotMatch(plain, /\$\{1:/);
+  assert.equal(snippets.length, 1);
+  const start = {line:0, character:4};
+  editor.selection = {active:start, start, isEmpty:true};
+  const selected = {start:{line:1, character:2}, end:{line:1, character:3}, isEmpty:false};
+  editor.selections = [editor.selection, selected];
+  target.lineAt = line => ({text:line === 0 ? '    ' : '  x'});
+  const edits = [];
+  editor.edit = async callback => {
+    callback({
+      insert: (where, value) => edits.push({where, value}),
+      replace: (where, value) => edits.push({where, value})
+    });
+    return true;
+  };
+  assert.equal(await insert(), plain);
+  assert.deepEqual(edits, [
+    {where:start, value:plain.replace(/\n/g, '\n    ')},
+    {where:selected, value:plain.replace(/\n/g, '\n  ')}
+  ]);
+  editor.edit = async () => false;
+  assert.equal(await insert(), undefined);
+  assert.deepEqual(h.errors, []);
+});
+
+test('project insert flushes dirty declarations, skips orphan architectures and extracts only the selected project file', timeout, async t => {
+  const h = harness(t);
+  const other = h.source('library');
+  const orphan = path.resolve('synthetic-lifecycle', 'other_arch.vhd');
+  h.load = async file => {
+    const project = h.makeProject(file);
+    project.sourceFiles.push(other, orphan);
+    return project;
+  };
+  const diskRead = h.read;
+  h.read = async file => file === orphan ? 'architecture rtl of missing is begin end rtl;' : diskRead(file);
+  await h.app.selectProject(h.xpr('A'));
+  const document = templateDocument(h, h.source('A'), 'module edited(input wire fresh); endmodule');
+  h.events.change.fire({document});
+  h.vscode.window.activeTextEditor = { document };
+  h.read = async () => { throw new Error('Project index must reuse cached source'); };
+  h.templateFiles = [];
+  h.vscode.window.showQuickPick = async choices => {
+    assert.deepEqual(Array.from(choices, c => c.label).sort(), ['edited', 'library_top']);
+    return choices.find(c => c.label === 'edited');
+  };
+  const code = await h.commands.get('fpgaWorkbench.insertInstantiation')();
+  assert.match(code, /edited\s+u_edited/);
+  assert.match(code, /\.fresh/);
+  assert.deepEqual(h.templateFiles, [document.uri.fsPath]);
+  const external = templateDocument(h, 'other/part.vhd', 'entity Part is port (data_i : in bit); end;');
+  h.templateFiles.length = 0;
+  h.vscode.window.showQuickPick = async choices => {
+    assert.deepEqual(Array.from(choices, c => c.label).sort(), ['Part', 'edited', 'library_top']);
+    return choices.find(c => c.label === 'library_top');
+  };
+  const cached = await h.commands.get('fpgaWorkbench.insertInstantiation')();
+  assert.match(cached, /library_top\s+u_library_top/);
+  assert.deepEqual(h.templateFiles, [external.uri.fsPath, other]);
+  assert.deepEqual(h.errors, []);
+});
+
+test('insert handles missing candidates, cancelled selection and editor changes without edits', timeout, async t => {
+  const h = harness(t);
+  const insert = h.commands.get('fpgaWorkbench.insertInstantiation');
+  assert.equal(await insert(), undefined);
+  assert.match(h.logs.at(-1), /目标 HDL/);
+  const document = templateDocument(h, 'target.v', '');
+  let edits = 0;
+  h.vscode.SnippetString = class {};
+  h.vscode.window.activeTextEditor = { document, insertSnippet: async () => { edits++; } };
+  assert.equal(await insert(), undefined);
+  assert.match(h.logs.at(-1), /未找到可实例化/);
+  document.getText = () => 'module part; endmodule';
+  assert.equal(await insert(), undefined);
+  h.vscode.window.showQuickPick = async choices => {
+    h.vscode.window.activeTextEditor = undefined;
+    return choices[0];
+  };
+  assert.equal(await insert(), undefined);
+  assert.equal(edits, 0);
+  assert.deepEqual(h.errors, []);
+});
 
 test('document symbols supply complete independent module ranges and name selections for native Sticky Scroll', timeout, async t => {
   const h = harness(t);

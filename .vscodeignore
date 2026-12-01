@@ -6,6 +6,8 @@
 !THIRD_PARTY_NOTICES.txt
 !language-configuration.json
 !vhdl-language-configuration.json
+!tcl-language-configuration.json
+!lpf-language-configuration.json
 !dist/extension.js
 !skills/fpga-workbench-filelist/SKILL.md
 !skills/fpga-workbench-filelist/scripts/export-filelist.cjs

@@ -2,7 +2,7 @@
   "name": "fpga-workbench",
   "displayName": "FPGA Workbench · 工程导航",
   "description": "任意目录打开文件夹，选中工程文件，剩下的交给我吧。",
-  "version": "0.2.37",
+  "version": "0.2.38",
   "publisher": "fpga-go",
   "icon": "media/fpga-go-marketplace.png",
   "galleryBanner": {
@@ -178,6 +178,16 @@
         "command": "fpgaWorkbench.selectColorScheme",
         "title": "选择语法配色方案",
         "category": "FPGA Workbench"
+      },
+      {
+        "command": "fpgaWorkbench.copyInstantiation",
+        "title": "生成并复制当前模块实例化模板",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.insertInstantiation",
+        "title": "插入工程模块实例化模板",
+        "category": "FPGA"
       }
     ],
     "viewsContainers": {
@@ -316,6 +326,16 @@
           "command": "fpgaWorkbench.parentConnections",
           "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@12"
+        },
+        {
+          "command": "fpgaWorkbench.copyInstantiation",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "fpgaWorkbench.instantiation@1"
+        },
+        {
+          "command": "fpgaWorkbench.insertInstantiation",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "fpgaWorkbench.instantiation@2"
         }
       ]
     },
@@ -353,6 +373,64 @@
           "vhdl"
         ],
         "configuration": "vhdl-language-configuration.json"
+      },
+      {
+        "id": "tcl",
+        "extensions": [
+          ".tcl"
+        ],
+        "aliases": [
+          "Tcl",
+          "tcl"
+        ],
+        "configuration": "tcl-language-configuration.json"
+      },
+      {
+        "id": "xdc",
+        "extensions": [
+          ".xdc"
+        ],
+        "aliases": [
+          "Xilinx Design Constraints",
+          "xdc"
+        ],
+        "configuration": "tcl-language-configuration.json"
+      },
+      {
+        "id": "sdc",
+        "extensions": [
+          ".sdc",
+          ".fdc",
+          ".ndc"
+        ],
+        "aliases": [
+          "Synopsys Design Constraints",
+          "sdc"
+        ],
+        "configuration": "tcl-language-configuration.json"
+      },
+      {
+        "id": "pdc",
+        "extensions": [
+          ".pdc"
+        ],
+        "aliases": [
+          "Physical Design Constraints",
+          "pdc"
+        ],
+        "configuration": "tcl-language-configuration.json"
+      },
+      {
+        "id": "lpf",
+        "extensions": [
+          ".lpf",
+          ".prf"
+        ],
+        "aliases": [
+          "Lattice Preferences",
+          "lpf"
+        ],
+        "configuration": "lpf-language-configuration.json"
       }
     ],
     "grammars": [
@@ -391,6 +469,36 @@
           "storage.type.userdefined",
           "variable.other.constant"
         ]
+      },
+      {
+        "language": "tcl",
+        "scopeName": "source.tcl",
+        "path": "syntaxes/tcl.tmLanguage.json"
+      },
+      {
+        "language": "xdc",
+        "scopeName": "source.xdc",
+        "path": "syntaxes/xdc.tmLanguage.json"
+      },
+      {
+        "language": "sdc",
+        "scopeName": "source.sdc",
+        "path": "syntaxes/sdc.tmLanguage.json"
+      },
+      {
+        "language": "pdc",
+        "scopeName": "source.pdc",
+        "path": "syntaxes/pdc.tmLanguage.json"
+      },
+      {
+        "language": "lpf",
+        "scopeName": "source.lpf",
+        "path": "syntaxes/lpf.tmLanguage.json"
+      },
+      {
+        "language": "vhdl",
+        "scopeName": "source.vhdl",
+        "path": "syntaxes/vhdl.tmLanguage.json"
       }
     ],
     "configuration": {
@@ -630,6 +738,11 @@
           ],
           "default": "native",
           "description": "导航候选显示方式。修改后下次查询生效。"
+        },
+        "fpgaWorkbench.instantiation.portComments": {
+          "type": "boolean",
+          "default": true,
+          "description": "在实例化模板中显示端口方向和类型注释。"
         }
       }
     },

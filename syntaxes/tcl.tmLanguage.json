@@ -1,0 +1,279 @@
+{
+  "name": "Tcl",
+  "scopeName": "source.tcl",
+  "patterns": [
+    { "include": "#script-boundaries" },
+    { "include": "#command" }
+  ],
+  "repository": {
+    "script-boundaries": {
+      "patterns": [
+        {
+          "name": "comment.line.number-sign.tcl",
+          "begin": "#",
+          "end": "(?=\\n)",
+          "patterns": [
+            {
+              "match": "\\\\\\n",
+              "name": "constant.character.escape.newline.tcl"
+            },
+            { "match": "\\\\[^\\n]" }
+          ]
+        },
+        {
+          "match": ";",
+          "name": "punctuation.terminator.command.tcl"
+        },
+        {
+          "match": "\\\\\\n",
+          "name": "constant.character.escape.newline.tcl"
+        },
+        {
+          "comment": "At script level these characters are ordinary data. The enclosing substitution or procedure body takes its closing delimiter first.",
+          "begin": "[\\]}]",
+          "end": "(?=[;\\]}\\n])",
+          "patterns": [
+            { "include": "#arguments" }
+          ]
+        },
+        {
+          "name": "meta.command.tcl",
+          "begin": "(proc)[ \\t]+((?:::)?[\\w:.-]+)(?=[\\s;\\]}]|\\\\\\n)",
+          "beginCaptures": {
+            "1": { "name": "keyword.control.tcl" },
+            "2": { "name": "entity.name.function.tcl" }
+          },
+          "end": "(?=[;\\]}\\n])",
+          "patterns": [
+            {
+              "name": "meta.block.tcl",
+              "begin": "(?<=\\})[ \\t]+(\\{)",
+              "beginCaptures": {
+                "1": { "name": "punctuation.section.braces.begin.tcl" }
+              },
+              "end": "\\}",
+              "endCaptures": {
+                "0": { "name": "punctuation.section.braces.end.tcl" }
+              },
+              "patterns": [
+                { "include": "$base" }
+              ]
+            },
+            { "include": "#arguments" }
+          ]
+        },
+        {
+          "name": "meta.command.tcl",
+          "begin": "(if)(?=[\\s;\\]}]|\\\\\\n)",
+          "beginCaptures": {
+            "1": { "name": "keyword.control.tcl" }
+          },
+          "end": "(?=[;\\]}\\n])",
+          "patterns": [
+            {
+              "name": "meta.block.tcl",
+              "begin": "(?<=\\})[ \\t]+(\\{)",
+              "beginCaptures": {
+                "1": { "name": "punctuation.section.braces.begin.tcl" }
+              },
+              "end": "\\}",
+              "endCaptures": {
+                "0": { "name": "punctuation.section.braces.end.tcl" }
+              },
+              "patterns": [
+                { "include": "$base" }
+              ]
+            },
+            {
+              "match": "(?:else|elseif|then)(?=[\\s;\\]}]|\\\\\\n)",
+              "name": "keyword.control.tcl"
+            },
+            {
+              "name": "meta.block.tcl",
+              "begin": "(?<=else)[ \\t]+(\\{)",
+              "beginCaptures": {
+                "1": { "name": "punctuation.section.braces.begin.tcl" }
+              },
+              "end": "\\}",
+              "endCaptures": {
+                "0": { "name": "punctuation.section.braces.end.tcl" }
+              },
+              "patterns": [
+                { "include": "$base" }
+              ]
+            },
+            { "include": "#arguments" }
+          ]
+        },
+        {
+          "name": "meta.command.tcl",
+          "begin": "(?:(while)[ \\t]+|(foreach)[ \\t]+([\\w:]+|\\{[\\w: \\t]+\\})[ \\t]+)(?=\\S)",
+          "beginCaptures": {
+            "1": { "name": "keyword.control.tcl" },
+            "2": { "name": "keyword.control.tcl" },
+            "3": { "name": "meta.identifier.tcl" }
+          },
+          "end": "(?=[;\\]}\\n])",
+          "patterns": [
+            { "include": "#loop-arguments" }
+          ]
+        }
+      ]
+    },
+    "command": {
+      "name": "meta.command.tcl",
+      "begin": "(?=[^\\s;\\]}])",
+      "end": "(?=[;\\]}\\n])",
+      "patterns": [
+        { "include": "#command-head" },
+        { "include": "#arguments" }
+      ]
+    },
+    "command-head": {
+      "patterns": [
+        {
+          "match": "\\G(?:if|elseif|else|switch|for|foreach|while|break|continue|return)(?=[\\s;\\]}]|\\\\\\n)",
+          "name": "keyword.control.tcl"
+        },
+        {
+          "match": "\\G(?:set|unset|incr|append|lappend|split|join|concat|list|lindex|llength|lrange|lsort|lsearch|dict|array|string|regexp|regsub|format|scan|expr|catch|try|throw|error|info|namespace|variable|global|upvar|uplevel|source|package|open|close|gets|read|puts|eof|flush|file|glob|cd|pwd|exec|clock|after)(?=[\\s;\\]}]|\\\\\\n)",
+          "name": "support.function.builtin.tcl"
+        },
+        {
+          "match": "\\G(?:create_project|open_project|close_project|current_project|current_fileset|get_files|get_runs|get_ips|get_ports|get_cells|get_pins|get_nets|get_clocks|get_bd_cells|set_property|get_property|create_clock|create_generated_clock|add_files|import_files|read_verilog|read_vhdl|read_xdc|read_ip|synth_design|opt_design|place_design|phys_opt_design|route_design|write_bitstream|write_checkpoint|report_timing_summary|report_utilization|report_drc|report_clock_interaction|launch_runs|wait_on_run|create_bd_design|generate_target|update_compile_order|project_new|project_open|project_close|project_exists|set_global_assignment|set_instance_assignment|set_location_assignment|execute_flow|execute_module|export_assignments|prj_project|prj_src|prj_impl|prj_strgy|prj_run|prj_syn|prj_dev|new_project|organize_tool_files|run_tool)(?=[\\s;\\]}]|\\\\\\n)",
+          "name": "support.function.eda.tcl"
+        }
+      ]
+    },
+    "arguments": {
+      "patterns": [
+        { "include": "#continuation" },
+        { "include": "#braced-word" },
+        { "include": "#quoted-word" },
+        {
+          "match": "-[A-Za-z][\\w-]*(?=[\\s;\\]}]|\\\\\\n)",
+          "name": "entity.other.attribute-name.option.tcl"
+        },
+        { "include": "#number" },
+        {
+          "name": "meta.word.tcl",
+          "begin": "(?=[^\\s;\\]}])",
+          "end": "(?=[\\s;\\]}]|\\\\\\n)",
+          "patterns": [
+            { "include": "#substitutions" },
+            { "include": "#identifier" }
+          ]
+        }
+      ]
+    },
+    "continuation": {
+      "match": "\\\\\\n",
+      "name": "constant.character.escape.newline.tcl"
+    },
+    "braced-word": {
+      "name": "meta.braced.tcl",
+      "begin": "\\{",
+      "beginCaptures": {
+        "0": { "name": "punctuation.section.braces.begin.tcl" }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": { "name": "punctuation.section.braces.end.tcl" }
+      },
+      "patterns": [
+        { "include": "#braced-word" },
+        { "include": "#continuation" },
+        { "match": "\\\\[^\\n]" },
+        { "include": "#identifier" }
+      ]
+    },
+    "quoted-word": {
+      "name": "string.quoted.double.tcl",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "include": "#substitutions" }
+      ]
+    },
+    "substitutions": {
+      "patterns": [
+        { "include": "#continuation" },
+        {
+          "match": "\\\\(?:x[\\da-fA-F]{1,2}|u[\\da-fA-F]{1,4}|U[\\da-fA-F]{1,8}|[0-7]{1,3}|[^\\n])",
+          "name": "constant.character.escape.tcl"
+        },
+        {
+          "name": "variable.other.braced.tcl",
+          "begin": "\\$\\{",
+          "end": "\\}"
+        },
+        {
+          "name": "variable.other.array.tcl",
+          "begin": "\\$(?:(?>\\w+|:{2,}))+\\(",
+          "end": "\\)",
+          "patterns": [
+            { "include": "#substitutions" }
+          ]
+        },
+        {
+          "match": "\\$(?:(?>\\w+|:{2,}))+",
+          "name": "variable.other.tcl"
+        },
+        {
+          "name": "meta.interpolation.command.tcl",
+          "contentName": "source.embedded.tcl",
+          "begin": "\\[",
+          "end": "\\]",
+          "patterns": [
+            { "include": "$base" }
+          ]
+        }
+      ]
+    },
+    "number": {
+      "match": "[+-]?(?:0[xX][\\da-fA-F]+|0[bB][01]+|0[oO][0-7]+|(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)(?=[\\s;\\]}]|\\\\\\n)",
+      "name": "constant.numeric.tcl"
+    },
+    "identifier": {
+      "match": "[[:alnum:]_:.]+",
+      "name": "meta.identifier.tcl"
+    },
+    "loop-arguments": {
+      "comment": "The first word is the while expression or the foreach value list. A following braced word is the script for the common single-list loop.",
+      "patterns": [
+        {
+          "name": "meta.braced.tcl",
+          "begin": "\\G\\{",
+          "beginCaptures": {
+            "0": { "name": "punctuation.section.braces.begin.tcl" }
+          },
+          "end": "\\}",
+          "endCaptures": {
+            "0": { "name": "punctuation.section.braces.end.tcl" }
+          },
+          "patterns": [
+            { "include": "#braced-word" },
+            { "include": "#continuation" },
+            { "match": "\\\\[^\\n]" },
+            { "include": "#identifier" }
+          ]
+        },
+        {
+          "name": "meta.block.tcl",
+          "begin": "(\\{)",
+          "beginCaptures": {
+            "1": { "name": "punctuation.section.braces.begin.tcl" }
+          },
+          "end": "\\}",
+          "endCaptures": {
+            "0": { "name": "punctuation.section.braces.end.tcl" }
+          },
+          "patterns": [
+            { "include": "$base" }
+          ]
+        },
+        { "include": "#arguments" }
+      ]
+    }
+  }
+}

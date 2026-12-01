@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const {loadProject, filelist} = require('./xpr');
 const {buildProjectTree} = require('./project-tree');
-const {HdlIndex} = require('./indexer');
+const {HdlIndex, extractModuleTemplates, formatInstantiation} = require('./indexer');
 const {SlangBackend} = require('./slang');
 const {readSource} = require('./encoding');
 const {HdlHighlighter} = require('./highlighting');
@@ -18,6 +18,22 @@ const isVhdlMod = m => Boolean(m && (m.vhdl || isVhdl(m.path)));
 const sameModName = (a, b, vhdl) => vhdl ? String(a || '').toLowerCase() === String(b || '').toLowerCase() : a === b;
 const selector = [{scheme:'file',pattern:'**/*.{v,sv,vh,svh,vhd,vhdl}'}];
 let active;
+
+function templatePath(document) {
+  const file = document?.uri.fsPath;
+  if (/\.(v|sv|vh|svh|vhd|vhdl)$/i.test(file || '')) return file;
+  if (document?.uri.scheme === 'untitled') {
+    const extension = {verilog:'v', systemverilog:'sv', vhdl:'vhd'}[document.languageId];
+    if (extension) return `${file}.${extension}`;
+  }
+}
+
+function openFileDocument(filePath) {
+  const fileKey = key(filePath);
+  const matches = doc => doc?.uri.scheme === 'file' && key(doc.uri.fsPath) === fileKey;
+  const activeDoc = vscode.window.activeTextEditor?.document;
+  return matches(activeDoc) ? activeDoc : vscode.workspace.textDocuments.find(matches);
+}
 
 class Workbench {
   constructor(context) {
@@ -979,6 +995,114 @@ class Workbench {
     if(hierId) this.lastRevealedId = hierId;
     await this.backend.showHierarchy(hierPath);
   }
+  async copyInstantiation(resource) {
+    const editor = vscode.window.activeTextEditor;
+    const uri = resource?.resourceUri ?? resource;
+    const doc = uri?.scheme === 'file' ? openFileDocument(uri.fsPath) : editor?.document;
+    const filePath = uri?.scheme === 'file' ? uri.fsPath : templatePath(doc);
+    if (!filePath && !doc) {
+      vscode.window.showInformationMessage('请先打开包含模块或实体的 HDL 源文件。');
+      return;
+    }
+    const text = doc?.getText() ?? await readSource(filePath, this.config().get('sourceEncoding', 'auto'));
+    const templates = filePath ? extractModuleTemplates(filePath, text) : [];
+    if (!templates.length) {
+      vscode.window.showInformationMessage('当前文件中未找到可实例化的 module 或 entity。');
+      return;
+    }
+    let chosen;
+    if (doc && doc === editor?.document && editor.selection?.active) {
+      const cursor = doc.offsetAt(editor.selection.active);
+      const ranges = t => t.bodyRanges ?? [{start:t.bodyStart, end:t.bodyEnd}];
+      chosen = templates.find(t => ranges(t).some(r => r.start <= cursor && cursor < r.end))
+        ?? templates.find(t => ranges(t).some(r => cursor === r.end));
+    }
+    if (!chosen) {
+      chosen = templates.length === 1 ? templates[0] : (await vscode.window.showQuickPick(
+        templates.map(template => ({label:template.name, template})), {title:'选择要生成实例化模板的模块'}
+      ))?.template;
+    }
+    if (!chosen) return;
+    const code = formatInstantiation(chosen, {
+      targetLanguage:isVhdl(filePath) ? 'vhdl' : 'verilog',
+      includeComments:this.config().get('instantiation.portComments', true), snippet:false
+    });
+    if (vscode.env?.clipboard?.writeText) {
+      await vscode.env.clipboard.writeText(code);
+      vscode.window.showInformationMessage(`已复制 ${chosen.name} 实例化模板到剪贴板。`);
+    }
+    return code;
+  }
+  async insertInstantiation() {
+    const editor = vscode.window.activeTextEditor;
+    const targetPath = templatePath(editor?.document);
+    if (!targetPath) {
+      vscode.window.showInformationMessage('请先在编辑器中打开目标 HDL 文件。');
+      return;
+    }
+    const revision = this.revision;
+    const choices = new Map();
+    const add = (mod, document) => {
+      const file = document && document.uri.scheme !== 'file' ? document.uri.toString() : key(mod.path);
+      const name = isVhdlMod(mod) && !mod.escaped ? mod.name.toLowerCase() : mod.name;
+      const id = JSON.stringify([file, name, Boolean(isVhdlMod(mod) && mod.escaped)]);
+      if (!choices.has(id)) choices.set(id, {
+        label:mod.name, description:path.basename(mod.path), detail:document?.uri.fsPath ?? mod.path, mod, document
+      });
+    };
+    if (this.project) {
+      this.flushDirtyDocuments();
+      for (const mod of this.index.modules({declarationsOnly:true})) add(mod);
+    }
+    for (const document of vscode.workspace.textDocuments) {
+      const file = templatePath(document);
+      if (!file || (document.uri.scheme === 'file' && this.members.has(key(file)))) continue;
+      for (const template of extractModuleTemplates(file, document.getText())) {
+        add({path:file, name:template.name, escaped:template.escaped}, document);
+      }
+    }
+    if (!choices.size) {
+      vscode.window.showInformationMessage('未找到可实例化的模块，请先加载工程或打开模块源文件。');
+      return;
+    }
+    const picked = await vscode.window.showQuickPick([...choices.values()], {title:'选择要插入的模块或实体', matchOnDescription:true, matchOnDetail:true});
+    if (!picked || !this.isCurrent(revision) || vscode.window.activeTextEditor !== editor) return;
+    const {mod, document} = picked;
+    if (document?.isClosed && document.uri.scheme !== 'file') return;
+    const source = document && !document.isClosed ? document : openFileDocument(mod.path);
+    const text = source?.getText() ?? this.candidateText(vscode.Uri.file(mod.path))
+      ?? await readSource(mod.path, this.config().get('sourceEncoding', 'auto'));
+    const template = extractModuleTemplates(mod.path, text).find(t =>
+      (!t.vhdl || Boolean(t.escaped) === Boolean(mod.escaped)) && sameModName(t.name, mod.name, t.vhdl && !t.escaped));
+    if (!template) {
+      vscode.window.showInformationMessage(`源文件中已找不到 ${mod.name} 的声明。`);
+      return;
+    }
+    const tabSize = Number(editor.options?.tabSize);
+    const indentUnit = editor.options?.insertSpaces === false ? '\t' : ' '.repeat(Number.isInteger(tabSize) && tabSize > 0 ? tabSize : 4);
+    const snippet = typeof vscode.SnippetString === 'function' && typeof editor.insertSnippet === 'function';
+    const code = formatInstantiation(template, {
+      targetLanguage:isVhdl(targetPath) ? 'vhdl' : 'verilog',
+      includeComments:this.config().get('instantiation.portComments', true), indentUnit, snippet
+    });
+    if (!this.isCurrent(revision) || vscode.window.activeTextEditor !== editor || editor.document.isClosed) return;
+    if (snippet) {
+      if (await editor.insertSnippet(new vscode.SnippetString(code)) === false) return;
+    } else if (editor.selection && typeof editor.edit === 'function') {
+      const applied = await editor.edit(builder => {
+        for (const selection of editor.selections ?? [editor.selection]) {
+          const start = selection.start ?? selection.active;
+          const prefix = editor.document.lineAt?.(start.line).text.slice(0, start.character) ?? '';
+          const indent = /^[ \t]*/.exec(prefix)[0];
+          const replacement = code.replace(/\n/g, '\n' + indent);
+          if (selection.isEmpty === false) builder.replace(selection, replacement);
+          else builder.insert(start, replacement);
+        }
+      });
+      if (applied === false) return;
+    }
+    return code;
+  }
   async chooseFileset() {
     if(!this.project) return this.selectProject();
     const revision=this.revision;
@@ -1057,6 +1181,8 @@ function activate(context) {
   app.linting = linting;
   context.subscriptions.push(linting,lintView);
   const commands={selectProject:u=>app.selectProject(u),switchProject:u=>app.selectProject(typeof u === 'string' || (u?.scheme === 'file' && typeof u.fsPath === 'string') ? u : undefined),closeProject:()=>app.closeProject(),refresh:()=>app.refresh(),selectFileset:()=>app.chooseFileset(),selectTop:()=>app.chooseTop(),exportFilelist:()=>app.exportFilelist(),openFilelistSkill:()=>app.openFilelistSkill(),projectInfo:()=>app.info(),peekDefinition:()=>app.navigate(true),gotoDefinition:()=>app.navigate(false),parentConnections:()=>app.findReferences(),openLocation:(l,id)=>app.openLocation(l,id),openHierarchy:(p,id)=>app.openHierarchy(p,id)};
+  commands.copyInstantiation = resource => app.copyInstantiation(resource);
+  commands.insertInstantiation = () => app.insertInstantiation();
   for(const [name,handler] of Object.entries(commands)) context.subscriptions.push(vscode.commands.registerCommand(`fpgaWorkbench.${name}`,async(...args)=>{try{return await handler(...args);}catch(e){app.report(e);}}));
   context.subscriptions.push(vscode.commands.registerCommand('fpgaWorkbench.runLint',()=>linting.run()),
     vscode.commands.registerCommand('fpgaWorkbench.showLintOutput',()=>linting.showOutput()),

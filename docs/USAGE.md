@@ -80,6 +80,17 @@ VHDL 索引保留各生成分支，循环按源码显示一次。
 
 ## 长代码阅读与着色
 
+打开下列文件后，VS Code 使用当前主题着色。
+
+| 文件 | 语法 |
+|---|---|
+| `.xdc` | Vivado 约束 |
+| `.sdc`、`.fdc`、`.ndc` | 时序与综合约束 |
+| `.pdc` | 物理约束 |
+| `.lpf`、`.prf` | Lattice 约束 |
+| `.tcl` | Tcl 脚本和 EDA 命令 |
+| `.vhd`、`.vhdl` | VHDL |
+
 加载工程后，向下滚动较长的模块，VS Code 原生 **Sticky Scroll** 会将模块声明所在行固定在顶部；用鼠标左键单击标题即可返回声明处。本版提供 `module` 的完整文档符号范围，大纲中的模块名称仍指向模块名。
 
 顶部固定遵循 VS Code 设置。需要启用时，在设置中搜索 **Sticky Scroll**，打开 **Editor › Sticky Scroll: Enabled**。插件不会修改用户的开关或显示行数。模块内部未保存的编辑也用于更新范围；关闭工程后停止提供该工程的模块符号。
@@ -173,6 +184,26 @@ begin/end 使用原生括号配对着色。
 词法着色不推断信号读写或时钟角色。
 导航仍按当前工程查询。
 工作区信任要求保持原有设置。
+
+## 生成模块实例化模板
+
+- **复制模板**。将光标放在 Verilog 模块或 VHDL 实体内。
+  在编辑器右键菜单中选择“生成并复制当前模块实例化模板”。
+  一个文件有多个定义时，也可以从列表选择。
+- **插入模板**。在目标 HDL 文件中运行“插入工程模块实例化模板”。
+  输入模块名，从工程或已打开的 HDL 文件中选择定义。
+  插件按目标语言插入实例，选中实例名供修改。
+- **调整连接**。模板按声明顺序列出参数和端口。
+  将同名连接替换为上层实际信号。
+  要隐藏端口注释，关闭 `fpgaWorkbench.instantiation.portComments`。
+
+两个命令也可从命令面板运行。单文件操作无需加载工程。
+
+VHDL 目标用 `entity work` 实例化 VHDL 实体。
+要在 VHDL 中实例化 Verilog 模块，先声明同名组件。
+生成的实例用 `component` 引用该组件。
+跨语言模板保留通用的十进制数和简单字符串。
+其他默认表达式用同名参数占位，可改为目标语言的表达式。
 
 ## 右侧缩略图标题
 
@@ -300,6 +331,7 @@ VSIX 输出到 `output/`，文件名自动采用 `package.json` 中的版本号�
 
 ## 参考和许可证
 
+- 实例化模板的交互参考 [Verilog Utils](https://marketplace.visualstudio.com/items?itemName=dururu1215.verilog-utils)。
 - [slang-server](https://github.com/hudson-trading/slang-server)：随包分发的语义后端。
 - [TerosHDL](https://github.com/TerosTechnology/vscode-terosHDL)：参考工程和层级交互，未复制其 GPL 源码。
 - [Digital IDE](https://github.com/Digital-EDA/Digital-IDE)：参考 FPGA 工程侧栏体验。

@@ -1,0 +1,99 @@
+{
+  "name": "VHDL",
+  "scopeName": "source.vhdl",
+  "patterns": [
+    {
+      "match": "--.*",
+      "name": "comment.line.double-dash.vhdl"
+    },
+    {
+      "name": "comment.block.vhdl",
+      "begin": "/\\*",
+      "end": "\\*/"
+    },
+    {
+      "match": "\\\\(?:\\\\\\\\|[^\\\\\\n])+\\\\",
+      "name": "meta.identifier.extended.vhdl"
+    },
+    {
+      "match": "(?i)\\b(?:\\d(?:_?\\d)*)?(?:[us]?[box]|d)\"[^\"\\n]*\"",
+      "name": "constant.numeric.bit-string.vhdl"
+    },
+    {
+      "name": "string.quoted.double.vhdl",
+      "begin": "\"",
+      "end": "\"(?!\")|$",
+      "patterns": [
+        {
+          "match": "\"\"",
+          "name": "constant.character.escape.quote.vhdl"
+        }
+      ]
+    },
+    {
+      "match": "(?<![\\w)\\\\\\]])'[^\\n]'",
+      "name": "constant.character.vhdl"
+    },
+    {
+      "match": "(?i)'(?:event|range|reverse_range|high|low|left|right|length|ascending|image|val|pos|stable|delayed|active|last_event|last_active|last_value|driving|driving_value|quiet|transaction|base|succ|pred|leftof|rightof|value|simple_name|instance_name|path_name|subtype|element)\\b",
+      "name": "support.function.attribute.vhdl"
+    },
+    {
+      "match": "(?i)\\b(entity|architecture|package(?:[ \\t]+body)?)[ \\t]+([[:alpha:]][[:alnum:]_]*)(?=[ \\t]*(?:\\b(?:is|of)\\b|--|$))",
+      "captures": {
+        "1": { "name": "storage.type.declaration.vhdl" },
+        "2": { "name": "entity.name.type.vhdl" }
+      }
+    },
+    {
+      "match": "(?i)\\b(component)[ \\t]+([[:alpha:]][[:alnum:]_]*)\\b",
+      "captures": {
+        "1": { "name": "storage.type.declaration.vhdl" },
+        "2": { "name": "entity.name.type.vhdl" }
+      }
+    },
+    {
+      "match": "(?i)\\b(function|procedure)[ \\t]+([[:alpha:]][[:alnum:]_]*)\\b",
+      "captures": {
+        "1": { "name": "storage.type.declaration.vhdl" },
+        "2": { "name": "entity.name.function.vhdl" }
+      }
+    },
+    {
+      "match": "(?i)\\b\\d(?:_?\\d)*#[\\da-f](?:_?[\\da-f])*(?:\\.[\\da-f](?:_?[\\da-f])*)?#(?:e[+-]?\\d(?:_?\\d)*)?(?!\\w)",
+      "name": "constant.numeric.based.vhdl"
+    },
+    {
+      "match": "(?i)\\b\\d(?:_?\\d)*(?:\\.\\d(?:_?\\d)*)?(?:e[+-]?\\d(?:_?\\d)*)?\\b",
+      "name": "constant.numeric.vhdl"
+    },
+    {
+      "match": "(?i)\\b(?:std_logic|std_ulogic|std_logic_vector|std_ulogic_vector|unsigned|signed|integer|natural|positive|boolean|bit|bit_vector|time|real|string|character|severity_level)\\b",
+      "name": "support.type.vhdl"
+    },
+    {
+      "match": "(?i)\\b(?:rising_edge|falling_edge|to_integer|to_unsigned|to_signed|resize|conv_integer|conv_std_logic_vector)\\b",
+      "name": "support.function.vhdl"
+    },
+    {
+      "match": "(?i)\\b(?:after|assert|assume|assume_guarantee|begin|case|cover|default|else|elsif|end|exit|fairness|for|generate|if|loop|next|on|others|postponed|reject|release|report|restrict|restrict_guarantee|return|select|sequence|severity|then|to|transport|unaffected|until|wait|when|while|with)\\b",
+      "name": "keyword.control.vhdl"
+    },
+    {
+      "match": "(?i)\\b(?:abs|and|downto|mod|nand|nor|not|or|rem|rol|ror|sla|sll|sra|srl|xnor|xor)\\b",
+      "name": "keyword.operator.vhdl"
+    },
+    {
+      "match": "(?i)\\b(?:access|alias|all|architecture|array|attribute|block|body|buffer|bus|component|configuration|constant|context|disconnect|entity|file|force|function|generic|group|guarded|impure|in|inertial|inout|is|label|library|linkage|literal|map|new|null|of|open|out|package|parameter|port|procedure|process|property|protected|pure|range|record|register|shared|signal|strong|subtype|type|units|use|variable|vmode|vprop|vunit)\\b",
+      "name": "keyword.other.vhdl"
+    },
+    {
+      "match": "(?i)\\b(?:true|false)\\b",
+      "name": "constant.language.vhdl"
+    },
+    {
+      "match": "[[:alpha:]][[:alnum:]_]*",
+      "name": "meta.identifier.vhdl"
+    }
+  ]
+}
