@@ -14,6 +14,72 @@ const root = path.resolve(__dirname, '..');
 const extensionSource = fs.readFileSync(path.join(root, 'src/extension.js'), 'utf8');
 const timeout = { timeout: 5000 };
 const canonical = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+
+test('unresolved Verilog instances survive semantic generate scopes and resolve after reload', {
+  skip: process.platform !== 'win32', timeout: 30000
+}, async t => {
+  const scratch = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'fpga-unresolved-'));
+  const h = harness(t, path.join(scratch, 'cache'));
+  t.after(async () => { await h.app.backend.stop(); fs.rmSync(scratch,{recursive:true,force:true}); });
+  const text = `\`ifdef UNUSED_VARIANT
+  module shell; endmodule
+  \`else
+  module shell;
+    missing u_root();
+    for(genvar i=0;i<2;i++) begin : lanes
+      missing u_scl(); missing u_sda();
+      \`ifdef UNUSED_INNER
+      missing u_macro_off();
+      \`endif
+      if(0) missing u_off();
+      if(0) begin : disabled missing u_hidden(); end
+      for(genvar j=0;j<1;j++) begin : nested missing u_nested(); end
+    end
+  endmodule
+  \`endif`;
+  const file = h.setSource(path.join(scratch,'shell.sv'),text);
+  fs.writeFileSync(file,text);
+  const xpr = path.join(scratch,'test.xpr');
+  h.projectFixture = {path:xpr,root:scratch,name:'test',top:'shell',warnings:[],sourceFiles:[file],includeDirs:[],defines:[],filesets:[],files:[]};
+  const load = async () => {
+    const original = Module._load;
+    Module._load = function(request,...args) {return request==='vscode' ? h.vscode : original.call(this,request,...args);};
+    try {await h.app.selectProject(xpr);} finally {Module._load=original;}
+  };
+  await load();
+  const [root] = await h.app.hierChildren();
+  const children = await h.app.hierChildren(root);
+  assert.equal(children.find(n=>n.instName==='u_root').kind,'UnresolvedInstance');
+  const lanes = children.find(n=>n.instName==='lanes');
+  const iterations = await h.app.hierChildren(lanes);
+  assert.equal(iterations.length,2);
+  const ids = new Set();
+  for(const scope of iterations) {
+    const items = await h.app.hierChildren(scope);
+    assert.deepEqual(Array.from(items,n=>n.instName).sort(),['nested','u_scl','u_sda']);
+    for(const name of ['u_scl','u_sda']) {
+      const item = items.find(n=>n.instName===name);
+      assert.equal(item.kind,'UnresolvedInstance');
+      assert.equal(item.collapsibleState,h.vscode.TreeItemCollapsibleState.None);
+      assert.equal(item.description,'missing · 未解析');
+      assert.ok(!ids.has(item.id)); ids.add(item.id);
+      await h.app.openLocation(...item.command.arguments);
+      assert.equal(canonical(h.lastOpenedDoc.uri.fsPath),canonical(file));
+      assert.equal(h.app.offset(text,h.lastOpenedDoc.options.selection.start),text.indexOf(name));
+    }
+    const [nestedScope] = await h.app.hierChildren(items.find(n=>n.instName==='nested'));
+    const nested = await h.app.hierChildren(nestedScope);
+    assert.deepEqual(Array.from(nested,n=>n.instName),['u_nested']);
+  }
+  const model = h.setSource(path.join(scratch,'missing.v'),'module missing; endmodule');
+  fs.writeFileSync(model,'module missing; endmodule');
+  h.projectFixture.sourceFiles.push(model);
+  await load();
+  const [resolvedRoot] = await h.app.hierChildren();
+  const resolved = await h.app.hierChildren(resolvedRoot);
+  assert.equal(resolved.filter(n=>n.instName==='u_root').length,1);
+  assert.equal(resolved.find(n=>n.instName==='u_root').kind,'Instance');
+});
 class Emitter {
   constructor() { this.listeners = new Set(); this.disposed = false; }
   event = listener => {

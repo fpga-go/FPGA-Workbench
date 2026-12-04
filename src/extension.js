@@ -464,8 +464,13 @@ class Workbench {
           node.lineage ||= node.hierPath || `${selfVhdl.path}:${selfVhdl.start}`;
         } else if(raw?.length || node) {
           const seen = new Set();
-          const parentVMod = node?.sourceModule || (hasVhdl && node?.declName
-            ? mods.find(m=>!isVhdlMod(m) && m.name===node.declName) : undefined);
+          const moduleCandidates = node?.declName ? mods.filter(m=>!isVhdlMod(m) && m.name===node.declName) : [];
+          const declarationFile = node?.declLoc?.uri ? key(vscode.Uri.parse(node.declLoc.uri).fsPath) : undefined;
+          const declarationText = declarationFile ? this.texts.get(declarationFile) : undefined;
+          const declarationStart = declarationText !== undefined ? this.offset(declarationText,node.declLoc.range.start) : undefined;
+          const parentVMod = node?.sourceModule || (declarationStart !== undefined
+            ? moduleCandidates.find(m=>key(m.path)===declarationFile && m.bodyStart===declarationStart)
+            : moduleCandidates.length===1 ? moduleCandidates[0] : undefined);
           const scopeLoc = node?.instLoc;
           const scopeText = parentVMod && scopeLoc?.uri && key(vscode.Uri.parse(scopeLoc.uri).fsPath) === key(parentVMod.path)
             ? this.texts.get(key(parentVMod.path)) : undefined;
@@ -486,7 +491,7 @@ class Workbench {
             const hasVhdlChild = hasVhdl && x.kind === 'Instance' && mods.find(m=>!isVhdlMod(m) && m.name===x.declName)?.instances.some(inst=>
               !mods.some(m=>!isVhdlMod(m) && m.name===inst.type) && mods.some(m=>isVhdlMod(m) && sameModName(m.name,inst.type,true))
             );
-            return this.node(seg,{id,parent:node,_cacheMode:cacheMode,kind:x.kind,sourceModule:x.kind==='Instance' ? undefined : parentVMod,children:x.hasChildren !== false || Boolean(hasVhdlChild) || (x.kind==='Scope' && hasVhdl),description:x.declName || x.kind,icon:x.kind==='Instance'?'symbol-module':'symbol-namespace',hierPath,instName:x.instName,declName:x.declName,instLoc:x.instLoc,declLoc:x.declLoc,command:{command:'fpgaWorkbench.openHierarchy',title:'打开模块',arguments:[hierPath,id]}});
+            return this.node(seg,{id,parent:node,_cacheMode:cacheMode,kind:x.kind,sourceModule:x.kind==='Instance' ? undefined : parentVMod,children:x.hasChildren !== false || Boolean(hasVhdlChild) || x.kind==='Scope',description:x.declName || x.kind,icon:x.kind==='Instance'?'symbol-module':'symbol-namespace',hierPath,instName:x.instName,declName:x.declName,instLoc:x.instLoc,declLoc:x.declLoc,command:{command:'fpgaWorkbench.openHierarchy',title:'打开模块',arguments:[hierPath,id]}});
           });
           if(hasVhdl && node?.hierPath && parentVMod && (node.kind === 'Instance' || blockStart !== undefined)) {
             for(const inst of this.index.instancesInVerilogBlock(parentVMod.path,parentVMod.start,blockStart)) {
@@ -498,6 +503,22 @@ class Workbench {
               if(seen.has(id)) id = `${id}#vhdl${inst.start}`;
               seen.add(id);
               items.push(this.node(inst.name,{id,parent:node,_cacheMode:cacheMode,kind:'Instance',module:vhdlMod,ancestors:[`${vhdlMod.path}:${vhdlMod.start}`],lineage:hierPath,children:vhdlMod.instances.length > 0,description:vhdlMod.name,icon:'symbol-module',hierPath,instName:inst.name,instType:inst.type,instStart:inst.start,parentModulePath:parentVMod.path,declName:vhdlMod.name,command:{command:'fpgaWorkbench.openLocation',title:'打开模块',arguments:[vhdlMod,id]}}));
+            }
+          }
+          // Supplement only the immediate, confirmed source block. Never promote
+          // instances from an unelaborated conditional branch into this scope.
+          if(node?.hierPath && parentVMod && (node.kind === 'Instance' || blockStart !== undefined)) {
+            for(const inst of this.index.instancesInVerilogBlock(parentVMod.path,parentVMod.start,blockStart)) {
+              if(items.some(it=>it.instName===inst.name)) continue;
+              const hierPath = `${node.hierPath}.${inst.name}`;
+              const id = `slang:${hierPath}`;
+              const loc = {path:parentVMod.path,start:inst.start,end:inst.end};
+              const line = this.position(this.texts.get(key(parentVMod.path)) || '',inst.start).line + 1;
+              items.push(this.node(inst.name,{id,parent:node,_cacheMode:cacheMode,kind:'UnresolvedInstance',
+                hierPath,instName:inst.name,instType:inst.type,declName:inst.type,instStart:inst.start,parentModulePath:parentVMod.path,
+                description:`${inst.type} · 未解析`,icon:'warning',
+                tooltip:`模块：${inst.type}\n实例：${inst.name}\n位置：${parentVMod.path}:${line}\n语义解析未返回此实例。模块定义可能缺失或解析失败。\n点击定位实例化源码。`,
+                command:{command:'fpgaWorkbench.openLocation',title:'打开实例',arguments:[loc,id]}}));
             }
           }
           if(node) { node._childrenMode = cacheMode; node._children = items; }

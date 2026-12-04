@@ -4728,7 +4728,9 @@ var require_indexer = __commonJS({
         const mod = this._files.get(fileKey(filePath))?.modules.find((m) => m.start === moduleStart);
         if (!mod || mod.vhdl) return [];
         mod._conditionalRanges ??= conditionalSourceRanges(mod);
-        return mod.instances.filter((inst) => inst.enclosingBlockStart === blockStart && !inst.conditionalContext && !mod._conditionalRanges.some(([start, end]) => start > (blockStart ?? -1) && start <= inst.bodyStart && inst.bodyEnd <= end));
+        const scopeToken = mod.file.tokens.find((token) => token.start === (blockStart ?? mod.bodyStart));
+        if (!scopeToken) return [];
+        return mod.instances.filter((inst) => inst.enclosingBlockStart === blockStart && inst.conditionalContext === scopeToken.conditionalContext && !mod._conditionalRanges.some(([start, end]) => start > (blockStart ?? -1) && start <= inst.bodyStart && inst.bodyEnd <= end));
       }
       documentUnits(filePath) {
         const file = this._files.get(fileKey(filePath));
