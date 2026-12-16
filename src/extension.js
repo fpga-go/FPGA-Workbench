@@ -127,6 +127,7 @@ class Workbench {
           'Vivado (Xilinx) 工程 (.xpr)':['xpr'],
           'Diamond (Lattice) 工程 (.lpf, .ldf)':['lpf','ldf'],
           'Libero (Microsemi) 工程 (.prjx)':['prjx'],
+          'HDL 源码（非工程模式）':['v','sv','vh','svh','vhd','vhdl'],
           'All Files (按 Filelist 解析)':['*']
         },
         canSelectMany:false
@@ -134,7 +135,14 @@ class Workbench {
       if(!picked?.length || !this.isCurrent(revision)) return;
       uri = picked[0];
     }
-    const xpr = typeof uri === 'string' ? uri : uri.fsPath;
+    const xpr = typeof uri === 'string'
+      ? uri
+      : uri?.fsPath && (!uri.scheme || uri.scheme === 'file')
+        ? uri.fsPath
+        : uri?.resourceUri?.fsPath && (!uri.resourceUri.scheme || uri.resourceUri.scheme === 'file')
+          ? uri.resourceUri.fsPath
+          : undefined;
+    if (!xpr) return;
     this.fileset = undefined; this.top = undefined;
     const loading = this.load(xpr), revision = this.revision;
     if(!await loading || !this.isCurrent(revision)) return;
@@ -146,6 +154,71 @@ class Workbench {
       this.context.workspaceState.update('top',undefined),
       vscode.commands.executeCommand('workbench.view.extension.fpgaWorkbench')
     ]);
+  }
+  async openNonProject(uri) {
+    const direct = typeof uri === 'string'
+      ? uri
+      : uri?.scheme === 'file' && uri.fsPath
+        ? uri.fsPath
+        : uri?.resourceUri?.fsPath && (!uri.resourceUri.scheme || uri.resourceUri.scheme === 'file')
+          ? uri.resourceUri.fsPath
+          : undefined;
+    if (direct) return this.selectProject(direct);
+    const revision = this.revision;
+    const items = [];
+    const activeDoc = vscode.window.activeTextEditor?.document;
+    if (activeDoc?.uri?.scheme === 'file' && /\.(v|sv|vh|svh|vhd|vhdl)$/i.test(activeDoc.uri.fsPath)) {
+      items.push({
+        label: '$(file-code) 使用当前文件所在目录',
+        description: path.dirname(activeDoc.uri.fsPath),
+        action: 'dir',
+        target: path.dirname(activeDoc.uri.fsPath)
+      });
+    }
+    for (const folder of (vscode.workspace.workspaceFolders || []).slice(0, 5)) {
+      if (!folder?.uri?.fsPath) continue;
+      items.push({
+        label: '$(root-folder) 使用当前工作区目录',
+        description: folder.uri.fsPath,
+        action: 'dir',
+        target: folder.uri.fsPath
+      });
+    }
+    items.push(
+      { label: '$(folder-opened) 选择源码目录...', description: '递归归类目录下的 HDL 与约束文件', action: 'pickDir' },
+      { label: '$(file-code) 选择 HDL 源文件...', description: '选中 .v/.sv/.vh/.svh/.vhd/.vhdl 并索引所在目录', action: 'pickFile' }
+    );
+    const picked = await vscode.window.showQuickPick(items, { title: '非工程模式：选择源码目录或 HDL 文件' });
+    if (!picked || !this.isCurrent(revision)) return;
+    let target = picked.target;
+    if (picked.action === 'pickDir') {
+      const chosen = await vscode.window.showOpenDialog({
+        title: '选择源码目录（非工程模式）',
+        canSelectFiles: false,
+        canSelectFolders: true,
+        canSelectMany: false
+      });
+      if (!chosen?.length || !this.isCurrent(revision)) return;
+      target = chosen[0].fsPath;
+    } else if (picked.action === 'pickFile') {
+      const chosen = await vscode.window.showOpenDialog({
+        title: '选择 HDL 源文件（非工程模式）',
+        canSelectFiles: true,
+        canSelectFolders: false,
+        canSelectMany: false,
+        filters: { 'HDL 源码 (.v, .sv, .vh, .svh, .vhd, .vhdl)': ['v', 'sv', 'vh', 'svh', 'vhd', 'vhdl'] }
+      });
+      if (!chosen?.length || !this.isCurrent(revision)) return;
+      target = chosen[0].fsPath;
+    }
+    if (!target) return;
+    await this.selectProject(target);
+    if (picked.action === 'pickFile' && !this.disposed && this.project && (key(this.project.path) === key(target) || (this.project.entryFile && key(this.project.entryFile) === key(target)))) {
+      const currentDoc = vscode.window.activeTextEditor?.document;
+      if (!(currentDoc?.uri?.scheme === 'file' && key(currentDoc.uri.fsPath) === key(target))) {
+        await vscode.window.showTextDocument(vscode.Uri.file(target), { preview: false });
+      }
+    }
   }
   async restore() {
     const revision = this.revision;
@@ -161,7 +234,7 @@ class Workbench {
     }
     if(!this.isCurrent(revision)) return;
     this.status.text = '$(warning) FPGA: 工程路径已失效';
-    this.output.appendLine('保存的 XPR 不存在，请重新选择工程。');
+    this.output.appendLine('保存的工程或源码路径不存在，请重新选择。');
   }
   async load(xpr) {
     if(this.disposed) return false;
@@ -292,8 +365,14 @@ class Workbench {
     const semantic = this.backend.running;
     const counts=this.backend.diagnosticsCounts || {errors:0,warnings:0};
     const backendLabel = semantic ? 'slang' : (this.backend.status === '结构索引 (VHDL)' ? '结构索引 (VHDL)' : '结构索引');
-    this.status.text = `$(circuit-board) ${this.project.name} · ${backendLabel}`;
-    this.status.tooltip = `${this.project.path}\n${this.project.sourceFiles.length} 个源文件；${this.project.warnings.length} 条提示\n点击查看路径和索引状态`;
+    if (this.project.projectType === 'nonproject') {
+      this.status.text = `$(circuit-board) ${this.project.name}（非工程）· ${backendLabel}`;
+      const entryLine = this.project.entryFile ? `\n入口文件：${this.project.entryFile}` : '';
+      this.status.tooltip = `非工程模式：${this.project.root}${entryLine}\n${this.project.sourceFiles.length} 个源文件；${this.project.warnings.length} 条提示\n点击查看路径和索引状态`;
+    } else {
+      this.status.text = `$(circuit-board) ${this.project.name} · ${backendLabel}`;
+      this.status.tooltip = `${this.project.path}\n${this.project.sourceFiles.length} 个源文件；${this.project.warnings.length} 条提示\n点击查看路径和索引状态`;
+    }
     this.hierView.description = semantic ? (counts.errors ? '语义层级 · 存在解析诊断' : '语义层级') : '结构层级（未展开条件）';
     this.fileView.description = `${this.project.sourceFiles.length} 个源文件`;
     this.fireTreeChange();
@@ -309,7 +388,8 @@ class Workbench {
   report(e) {this.output.appendLine(e.stack || String(e));vscode.window.showErrorMessage(`FPGA Workbench: ${e.message || e}`);}
   clearWatchers() {for(const w of this.watchers) w.dispose();this.watchers=[];}
   installWatchers() {
-    const configPaths = [
+    const isNonProject = this.project.projectType === 'nonproject';
+    const configPaths = isNonProject ? [] : [
       this.project.path,
       this.project.ldfPath,
       this.project.lpfPath,
@@ -331,17 +411,30 @@ class Workbench {
       else outsideRoot.push(dir);
     }
     const patterns = [];
-    if(insideRoot.length) {
+    if(isNonProject) {
+      if(root) patterns.push(new vscode.RelativePattern(root,'**/*'));
+    } else if(insideRoot.length) {
       const recursive = insideRoot.some(rel=>rel !== '' && rel !== '.');
       patterns.push(new vscode.RelativePattern(root,recursive ? '**/*' : '*'));
     }
     for(const dir of outsideRoot) patterns.push(new vscode.RelativePattern(dir,'*'));
+    const skipDir = /^(?:\..*|node_modules|__pycache__|xsim\.dir|.*_tcr\.dir|.*\.runs|.*\.cache|.*\.hw|.*\.ip_user_files|syntmp|synwork|synlog)$/i;
+    const nonProjectExts = /\.(v|sv|vh|svh|vhd|vhdl|xdc|sdc|lpf|pdc|fdc|ndc|prf)$/i;
+    const rootSegments = fsPath => {
+      if(!isNonProject || !root) return undefined;
+      const rel = path.relative(root,fsPath);
+      if(!rel || rel.startsWith('..') || path.isAbsolute(rel)) return undefined;
+      return rel.split(/[\\/]/).slice(0,-1);
+    };
     const revision = this.revision;
     for(const pattern of patterns) {
       const w = vscode.workspace.createFileSystemWatcher(pattern);
       const change = (uri,type) => {
         const fileKey = key(uri.fsPath);
-        if(!watchedKeys.has(fileKey) && !/\.(vh|svh)$/i.test(uri.fsPath)) return;
+        const dirsInRoot = rootSegments(uri.fsPath);
+        if(dirsInRoot?.some(part=>skipDir.test(part))) return;
+        const nonProjectStructuralChange = isNonProject && (type === 1 || type === 3) && nonProjectExts.test(uri.fsPath) && Boolean(dirsInRoot);
+        if(!watchedKeys.has(fileKey) && !/\.(vh|svh)$/i.test(uri.fsPath) && !nonProjectStructuralChange) return;
         ++this.sourceRevision;
         this.backend.changed(uri,type);
         if(type !== 2 || configKeys.has(fileKey) || !/\.(v|sv|vh|svh|vhd|vhdl)$/i.test(uri.fsPath)) {
@@ -415,8 +508,14 @@ class Workbench {
     if(node?.items) return node.items;
     if(node) return [];
     const folder = vscode.workspace.workspaceFolders?.[0];
-    const relative = folder ? slash(path.relative(folder.uri.fsPath,this.project.path)) : this.project.path;
-    const root = this.node(this.project.name,{children:true,contextValue:'fpgaWorkbench.project',description:relative,tooltip:`XPR: ${this.project.path}\n工作区 → XPR: ${relative}`,icon:'circuit-board',items:[]});
+    const isNonProject = this.project.projectType === 'nonproject';
+    const relative = folder ? slash(path.relative(folder.uri.fsPath,isNonProject ? this.project.root : this.project.path)) : (isNonProject ? this.project.root : this.project.path);
+    const root = isNonProject
+      ? this.node(this.project.name,{children:true,contextValue:'fpgaWorkbench.project',
+          description:relative ? `非工程 · ${relative}` : '非工程模式',
+          tooltip:`非工程模式：${this.project.root}${this.project.entryFile ? `\n入口文件：${this.project.entryFile}` : ''}\n工作区 → 目录：${relative || '.'}`,
+          icon:'folder-library',items:[]})
+      : this.node(this.project.name,{children:true,contextValue:'fpgaWorkbench.project',description:relative,tooltip:`XPR: ${this.project.path}\n工作区 → XPR: ${relative}`,icon:'circuit-board',items:[]});
     const render = entry => {
       if(entry.kind !== 'file') return this.node(entry.label,{children:true,
         description:entry.kind === 'fileset' ? `${entry.type} · ${entry.count}` : undefined,
@@ -997,7 +1096,7 @@ class Workbench {
     const page=this.candidatePage(locations);
     if(page)return vscode.window.showTextDocument(page.uri,{selection:page.range,preview:true});
     const targets=(showPeek ? this.previewLocations(locations) : locations || []).map(l=>l.targetUri ? new vscode.Location(l.targetUri,l.targetSelectionRange || l.targetRange):l);
-    if(!targets.length) {vscode.window.showInformationMessage('当前工程中没有找到定义。请检查文件集、宏定义和 include 路径。');return;}
+    if(!targets.length) {vscode.window.showInformationMessage(this.project?.projectType === 'nonproject' ? '当前目录中没有找到定义。请检查源码文件、宏定义和 include 路径。' : '当前工程中没有找到定义。请检查文件集、宏定义和 include 路径。');return;}
     await vscode.commands.executeCommand('editor.action.goToLocations',editor.document.uri,position,targets,showPeek?'peek':'goto','未找到定义',showPeek);
   }
   async findReferences() {
@@ -1126,6 +1225,10 @@ class Workbench {
   }
   async chooseFileset() {
     if(!this.project) return this.selectProject();
+    if(this.project.projectType === 'nonproject') {
+      vscode.window.showInformationMessage('非工程模式按目录自动归类源文件，无需切换文件集。');
+      return;
+    }
     const revision=this.revision;
     const picked=await vscode.window.showQuickPick(this.project.filesets.filter(s=>/design/i.test(s.type)).map(s=>({label:s.name,description:s.type})),{title:'选择设计文件集'});
     if(!picked || !this.isCurrent(revision))return;this.fileset=picked.label;this.top=undefined;
@@ -1159,11 +1262,17 @@ class Workbench {
   async info() {
     if(!this.project) return this.selectProject();
     const p=this.project;
-    const toolLabel = p.projectType === 'lattice' ? 'Diamond' : p.projectType === 'libero' ? 'Libero' : 'Vivado';
-    this.output.appendLine(`\n工程：${p.name}\n工程文件：${p.path}\n根目录：${p.root}\n器件：${p.part || '未知'}\n${toolLabel}：${p.vivadoVersion || '未知'}\n顶层：${this.top || p.top || '自动'}\n后端：${this.backend.status || (this.backend.running?'slang':'结构索引')}\n源文件：${p.sourceFiles.length}\ninclude：${p.includeDirs.join('; ')}\n宏定义：${p.defines.join('; ')}`);
-    if(p.projectType==='lattice' && p.lpf)this.output.appendLine(`LPF 约束：${p.lpfPath || p.path}（LOCATE ${p.lpf.locates.length}，IOBUF ${p.lpf.iobufs.length}，FREQUENCY ${p.lpf.frequencies.length}）`);
-    if(p.projectType==='libero' && p.pdc)this.output.appendLine(`PDC 约束：${p.pdcPath}（IO ${p.pdc.ios.length}，Bank ${p.pdc.iobanks.length}）`);
-    for(const f of vscode.workspace.workspaceFolders || [])this.output.appendLine(`工作区 ${f.name} → XPR：${slash(path.relative(f.uri.fsPath,p.path))}`);
+    if(p.projectType === 'nonproject') {
+      const entryLine = p.entryFile ? `\n入口文件：${p.entryFile}` : '';
+      this.output.appendLine(`\n模式：非工程模式（${p.nonProjectMode === 'file' ? '源文件入口' : '目录扫描'}）\n根目录：${p.root}${entryLine}\n顶层：${this.top || p.top || '自动'}\n后端：${this.backend.status || (this.backend.running?'slang':'结构索引')}\n源文件：${p.sourceFiles.length}\ninclude：${p.includeDirs.join('; ')}\n宏定义：${p.defines.join('; ')}`);
+      for(const f of vscode.workspace.workspaceFolders || [])this.output.appendLine(`工作区 ${f.name} → 目录：${slash(path.relative(f.uri.fsPath,p.root)) || '.'}`);
+    } else {
+      const toolLabel = p.projectType === 'lattice' ? 'Diamond' : p.projectType === 'libero' ? 'Libero' : 'Vivado';
+      this.output.appendLine(`\n工程：${p.name}\n工程文件：${p.path}\n根目录：${p.root}\n器件：${p.part || '未知'}\n${toolLabel}：${p.vivadoVersion || '未知'}\n顶层：${this.top || p.top || '自动'}\n后端：${this.backend.status || (this.backend.running?'slang':'结构索引')}\n源文件：${p.sourceFiles.length}\ninclude：${p.includeDirs.join('; ')}\n宏定义：${p.defines.join('; ')}`);
+      if(p.projectType==='lattice' && p.lpf)this.output.appendLine(`LPF 约束：${p.lpfPath || p.path}（LOCATE ${p.lpf.locates.length}，IOBUF ${p.lpf.iobufs.length}，FREQUENCY ${p.lpf.frequencies.length}）`);
+      if(p.projectType==='libero' && p.pdc)this.output.appendLine(`PDC 约束：${p.pdcPath}（IO ${p.pdc.ios.length}，Bank ${p.pdc.iobanks.length}）`);
+      for(const f of vscode.workspace.workspaceFolders || [])this.output.appendLine(`工作区 ${f.name} → XPR：${slash(path.relative(f.uri.fsPath,p.path))}`);
+    }
     for(const w of p.warnings)this.output.appendLine(`提示：${w}`);
     const counts=this.backend.diagnosticsCounts;
     if(counts)this.output.appendLine(`语义服务诊断：${counts.errors} 个错误、${counts.warnings} 个警告（不是 Vivado 编译结果）。`);
@@ -1201,7 +1310,7 @@ function activate(context) {
   const linting = new HdlLinter(vscode, () => app.project, {state: context.workspaceState,onDidChange:snapshot=>lintView.update(snapshot)});
   app.linting = linting;
   context.subscriptions.push(linting,lintView);
-  const commands={selectProject:u=>app.selectProject(u),switchProject:u=>app.selectProject(typeof u === 'string' || (u?.scheme === 'file' && typeof u.fsPath === 'string') ? u : undefined),closeProject:()=>app.closeProject(),refresh:()=>app.refresh(),selectFileset:()=>app.chooseFileset(),selectTop:()=>app.chooseTop(),exportFilelist:()=>app.exportFilelist(),openFilelistSkill:()=>app.openFilelistSkill(),projectInfo:()=>app.info(),peekDefinition:()=>app.navigate(true),gotoDefinition:()=>app.navigate(false),parentConnections:()=>app.findReferences(),openLocation:(l,id)=>app.openLocation(l,id),openHierarchy:(p,id)=>app.openHierarchy(p,id)};
+  const commands={selectProject:u=>app.selectProject(u),openNonProject:u=>app.openNonProject(u),switchProject:u=>app.selectProject(typeof u === 'string' || (u?.scheme === 'file' && typeof u.fsPath === 'string') ? u : undefined),closeProject:()=>app.closeProject(),refresh:()=>app.refresh(),selectFileset:()=>app.chooseFileset(),selectTop:()=>app.chooseTop(),exportFilelist:()=>app.exportFilelist(),openFilelistSkill:()=>app.openFilelistSkill(),projectInfo:()=>app.info(),peekDefinition:()=>app.navigate(true),gotoDefinition:()=>app.navigate(false),parentConnections:()=>app.findReferences(),openLocation:(l,id)=>app.openLocation(l,id),openHierarchy:(p,id)=>app.openHierarchy(p,id)};
   commands.copyInstantiation = resource => app.copyInstantiation(resource);
   commands.insertInstantiation = () => app.insertInstantiation();
   for(const [name,handler] of Object.entries(commands)) context.subscriptions.push(vscode.commands.registerCommand(`fpgaWorkbench.${name}`,async(...args)=>{try{return await handler(...args);}catch(e){app.report(e);}}));

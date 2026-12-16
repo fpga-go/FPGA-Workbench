@@ -238,8 +238,8 @@ class SlangBackend {
     this.sourceSet = new Set((project.sourceFiles || []).map(canonical));
     const settings = vscode.workspace.getConfiguration('fpgaWorkbench');
     if (settings.get('backend', 'auto') === 'builtin') { this.status = 'disabled'; return false; }
-    if (project.sourceFiles?.length && project.sourceFiles.every(file => /\.vhdl?$/i.test(file))) {
-      this.status = '结构索引 (VHDL)';
+    if (!(project.sourceFiles || []).some(file => /\.(sv|v)$/i.test(file))) {
+      this.status = project.sourceFiles?.some(file => /\.vhdl?$/i.test(file)) ? '结构索引 (VHDL)' : '结构索引';
       return false;
     }
     this.encoding = settings.get('sourceEncoding', 'auto');

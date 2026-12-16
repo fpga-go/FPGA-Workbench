@@ -2,7 +2,7 @@
   "name": "fpga-workbench",
   "displayName": "FPGA Workbench · 工程导航",
   "description": "任意目录打开文件夹，选中工程文件，剩下的交给我吧。",
-  "version": "0.2.40",
+  "version": "0.2.41",
   "publisher": "fpga-go",
   "icon": "media/fpga-go-marketplace.png",
   "galleryBanner": {
@@ -112,6 +112,12 @@
         "icon": "$(folder-opened)"
       },
       {
+        "command": "fpgaWorkbench.openNonProject",
+        "title": "非工程模式：打开源码目录或文件",
+        "category": "FPGA",
+        "icon": "$(folder-library)"
+      },
+      {
         "command": "fpgaWorkbench.switchProject",
         "title": "切换工程",
         "category": "FPGA",
@@ -218,7 +224,7 @@
     "viewsWelcome": [
       {
         "view": "fpgaWorkbench.files",
-        "contents": "任意目录打开文件夹，选中工程文件，剩下的交给我吧。\n支持 Vivado (.xpr) · Diamond (.lpf / .ldf) · Libero (.prjx) · Filelist\n[选择工程](command:fpgaWorkbench.selectProject)",
+        "contents": "任意目录打开文件夹，选中工程文件，或直接打开源码目录。\n支持 Vivado (.xpr) · Diamond (.lpf / .ldf) · Libero (.prjx) · Filelist · 非工程模式\n[选择工程](command:fpgaWorkbench.selectProject)\n[非工程模式（目录 / 源码）](command:fpgaWorkbench.openNonProject)",
         "when": "!fpgaWorkbench.hasProject"
       }
     ],
@@ -251,6 +257,15 @@
           "command": "fpgaWorkbench.selectProject",
           "when": "view == fpgaWorkbench.files && !fpgaWorkbench.hasProject",
           "group": "navigation@1"
+        },
+        {
+          "command": "fpgaWorkbench.openNonProject",
+          "when": "view == fpgaWorkbench.files && !fpgaWorkbench.hasProject",
+          "group": "navigation@2"
+        },
+        {
+          "command": "fpgaWorkbench.openNonProject",
+          "when": "view == fpgaWorkbench.files && fpgaWorkbench.hasProject"
         },
         {
           "command": "fpgaWorkbench.switchProject",
@@ -301,7 +316,19 @@
           "group": "project@2"
         }
       ],
+      "explorer/context": [
+        {
+          "command": "fpgaWorkbench.openNonProject",
+          "when": "explorerResourceIsFolder || resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "navigation@10"
+        }
+      ],
       "editor/context": [
+        {
+          "command": "fpgaWorkbench.openNonProject",
+          "when": "!fpgaWorkbench.editorInProject && resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "navigation@15"
+        },
         {
           "command": "fpgaWorkbench.configureLint",
           "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",

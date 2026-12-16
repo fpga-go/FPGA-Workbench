@@ -7,6 +7,10 @@ const { readSource } = require('./encoding');
 const { HdlIndex } = require('./indexer');
 
 const HDL_EXTENSIONS = new Set(['.v', '.sv', '.vh', '.svh', '.vhd', '.vhdl']);
+const CONSTRAINT_EXTENSIONS = new Set(['.xdc', '.sdc', '.lpf', '.pdc', '.fdc', '.ndc', '.prf']);
+const NON_PROJECT_SKIP_DIRS = /^(\..*|node_modules|__pycache__|xsim\.dir|.*_tcr\.dir|.*\.runs|.*\.cache|.*\.hw|.*\.ip_user_files|syntmp|synwork|synlog)$/i;
+const NON_PROJECT_MAX_DEPTH = 10;
+const NON_PROJECT_MAX_FILES = 5000;
 const isVhdlPath = file => /\.(?:vhd|vhdl)$/i.test(String(file || ''));
 const ipStubType = file => isVhdlPath(file) ? 'VHDL IP Stub' : 'Verilog IP Stub';
 const LATTICE_IP_EXTENSIONS = new Set(['.ipx', '.sbx', '.lpc']);
@@ -1574,9 +1578,219 @@ async function loadLiberoProject(prjxPath, options = {}) {
   };
 }
 
+function isNonProjectSimFile(relativePath) {
+  const normalized = String(relativePath || '').replace(/\\/g, '/');
+  const segments = normalized.split('/').filter(Boolean);
+  const parents = segments.slice(0, -1);
+  const base = segments.at(-1) || '';
+  if (parents.some(seg => /^(tb|sim|testbench|simulation)$/i.test(seg))) return true;
+  return /^(tb_|.*_tb\.)/i.test(base);
+}
+
+async function collectNonProjectFiles(rootDir, options = {}) {
+  const resolvedRoot = path.resolve(rootDir);
+  const maxDepth = Number.isInteger(options.maxDepth) && options.maxDepth >= 0 ? options.maxDepth : NON_PROJECT_MAX_DEPTH;
+  const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles >= 0 ? options.maxFiles : NON_PROJECT_MAX_FILES;
+  const files = [];
+  const includeHintDirs = [];
+  let truncated = false;
+
+  async function walk(currentDir, depth) {
+    if (truncated || depth > maxDepth) return;
+    let entries = [];
+    try { entries = await fs.readdir(currentDir, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name, 'en'));
+    for (const entry of entries) {
+      if (truncated) return;
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        if (NON_PROJECT_SKIP_DIRS.test(entry.name)) continue;
+        if (/^(inc|include|includes|hdr|headers)$/i.test(entry.name)) {
+          includeHintDirs.push(fullPath);
+        }
+        if (depth < maxDepth) await walk(fullPath, depth + 1);
+      } else if (entry.isFile()) {
+        const ext = path.extname(entry.name).toLowerCase();
+        if (HDL_EXTENSIONS.has(ext) || CONSTRAINT_EXTENSIONS.has(ext)) {
+          if (files.length >= maxFiles) {
+            truncated = true;
+            return;
+          }
+          files.push(fullPath);
+        }
+      }
+    }
+  }
+
+  await walk(resolvedRoot, 0);
+  return { files, includeHintDirs: unique(includeHintDirs), truncated };
+}
+
+async function inferNonProjectTop(sourceFiles, entryFile) {
+  if (!sourceFiles.length) return '';
+  const entries = [];
+  for (let i = 0; i < sourceFiles.length; i += 16) {
+    const chunk = sourceFiles.slice(i, i + 16);
+    const results = await Promise.all(chunk.map(async file => {
+      try { return [file, await readSource(file, 'auto')]; }
+      catch (_) { return null; }
+    }));
+    for (const item of results) if (item) entries.push(item);
+  }
+  if (!entries.length) return '';
+  const index = new HdlIndex();
+  index.updateBatch(entries);
+  const mods = index.modules();
+  if (!mods.length) return '';
+
+  const calledExact = new Set();
+  const allCalledLower = new Set();
+  const calledLowerFromVhdl = new Set();
+  for (const mod of mods) {
+    for (const inst of mod.instances.flatMap(i => [i, ...(i.variants || [])])) {
+      if (!inst?.type) continue;
+      calledExact.add(inst.type);
+      allCalledLower.add(inst.type.toLowerCase());
+      if (mod.vhdl) calledLowerFromVhdl.add(inst.type.toLowerCase());
+    }
+  }
+  const isCalled = mod => mod.vhdl
+    ? allCalledLower.has(mod.name.toLowerCase())
+    : (calledExact.has(mod.name) || calledLowerFromVhdl.has(mod.name.toLowerCase()));
+
+  const roots = mods.filter(m => !isCalled(m));
+  if (roots.length === 1) return roots[0].name;
+  if (roots.length > 1) return '';
+  if (entryFile) {
+    const entryKey = key(entryFile);
+    const entryMod = mods.find(m => m.path && key(m.path) === entryKey);
+    if (entryMod) return entryMod.name;
+  }
+  return mods[0]?.name || '';
+}
+
+async function loadNonProject(targetPath, options = {}) {
+  const resolvedTarget = path.resolve(targetPath);
+  const stat = await fs.stat(resolvedTarget);
+  let root;
+  let entryFile = null;
+  let nonProjectMode;
+  if (stat.isDirectory()) {
+    root = resolvedTarget;
+    nonProjectMode = 'directory';
+  } else if (stat.isFile() && HDL_EXTENSIONS.has(path.extname(resolvedTarget).toLowerCase())) {
+    root = path.dirname(resolvedTarget);
+    entryFile = resolvedTarget;
+    nonProjectMode = 'file';
+  } else {
+    throw new Error(`非工程模式仅支持源码目录或 HDL 源文件（.v/.sv/.vh/.svh/.vhd/.vhdl）：${resolvedTarget}`);
+  }
+
+  const collected = await collectNonProjectFiles(root, options);
+  const warnings = [];
+  if (collected.truncated) {
+    const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles >= 0 ? options.maxFiles : NON_PROJECT_MAX_FILES;
+    warnings.push(`源码目录文件数超过上限（${maxFiles}），已截断部分文件。`);
+  }
+  const collectedFiles = [...collected.files];
+  if (entryFile && !collectedFiles.some(file => key(file) === key(entryFile))) {
+    collectedFiles.push(entryFile);
+  }
+
+  const designFiles = [];
+  const headerFiles = [];
+  const simFiles = [];
+  const constrFiles = [];
+  const makeEntry = (filePath, relPath, fileset, usedIn) => ({
+    path: filePath,
+    rawPath: relPath,
+    fileset,
+    type: inferredType(filePath),
+    exists: true,
+    existence: 'exists',
+    enabled: true,
+    usedIn,
+    library: 'work',
+    generated: false,
+    selected: true,
+  });
+
+  for (const filePath of collectedFiles) {
+    const ext = path.extname(filePath).toLowerCase();
+    const relPath = path.relative(root, filePath).replace(/\\/g, '/');
+    if (CONSTRAINT_EXTENSIONS.has(ext)) {
+      constrFiles.push(makeEntry(filePath, relPath, '约束文件', ['synthesis', 'implementation']));
+    } else if (ext === '.vh' || ext === '.svh') {
+      headerFiles.push(makeEntry(filePath, relPath, '头文件', ['synthesis', 'simulation']));
+    } else if (isNonProjectSimFile(relPath)) {
+      simFiles.push(makeEntry(filePath, relPath, '仿真源码', ['simulation']));
+    } else if (HDL_EXTENSIONS.has(ext)) {
+      designFiles.push(makeEntry(filePath, relPath, '设计源码', ['synthesis', 'simulation']));
+    }
+  }
+
+  const hdlFiles = [...designFiles, ...headerFiles, ...simFiles];
+  const files = [...hdlFiles, ...constrFiles];
+  const sourceFiles = unique(hdlFiles.map(file => file.path));
+
+  const refPath = path.join(root, '.nonproject');
+  const includeDirs = [root, ...collected.includeHintDirs];
+  for (const file of sourceFiles.filter(file => /\.(vh|svh)$/i.test(file))) {
+    includeDirs.push(path.dirname(file));
+  }
+  for (const dir of array(options.includeDirs)) {
+    if (!dir || !String(dir).trim()) continue;
+    try { includeDirs.push(resolveXprPath(String(dir).trim(), refPath)); }
+    catch (error) { warnings.push(error.message); }
+  }
+
+  const defines = [];
+  for (const def of array(options.defines)) {
+    if (def && String(def).trim()) defines.push(String(def).trim());
+  }
+
+  const top = await inferNonProjectTop(sourceFiles, entryFile);
+
+  const filesets = [];
+  if (designFiles.length) filesets.push({ name: '设计源码', type: 'DesignSrcs', top, srcSets: [] });
+  if (headerFiles.length) filesets.push({ name: '头文件', type: 'Headers', top: '', srcSets: [] });
+  if (simFiles.length) filesets.push({ name: '仿真源码', type: 'SimulationSrcs', top: '', srcSets: [] });
+  if (constrFiles.length) filesets.push({ name: '约束文件', type: 'Constrs', top: '', srcSets: [] });
+  if (!filesets.length) {
+    filesets.push({ name: '设计源码', type: 'DesignSrcs', top: '', srcSets: [] });
+    warnings.push(`未在目录中发现 HDL 源码或约束文件：${root}`);
+  }
+
+  return {
+    path: resolvedTarget,
+    root,
+    name: path.basename(root) || root,
+    part: '',
+    vivadoVersion: '',
+    projectType: 'nonproject',
+    nonProjectMode,
+    entryFile,
+    top,
+    filesets,
+    selectedFilesets: filesets.map(set => set.name),
+    files,
+    sourceFiles,
+    ipReferences: [],
+    includeSimulation: true,
+    includeDirs: unique(includeDirs),
+    defines: [...new Set(defines)],
+    warnings: [...new Set(warnings)],
+  };
+}
+
 async function loadProject(xprPath, options = {}) {
   const projectPath = path.resolve(xprPath);
+  let stat = null;
+  try { stat = await fs.stat(projectPath); }
+  catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error; }
+  if (stat?.isDirectory()) return loadNonProject(projectPath, options);
   const ext = path.extname(projectPath).toLowerCase();
+  if (HDL_EXTENSIONS.has(ext)) return loadNonProject(projectPath, options);
   if (ext === '.lpf' || ext === '.ldf') return loadLatticeProject(projectPath, options);
   if (ext === '.prjx') return loadLiberoProject(projectPath, options);
   if (ext !== '.xpr') return loadFilelistProject(projectPath, options);
@@ -1782,6 +1996,10 @@ function filelist(project, baseDirectory, options = {}) {
       `// Libero PDC: ${slash(project.pdcPath)}`,
       ...(project.pdc ? [`// PDC constraints: ios ${project.pdc.ios.length}; iobanks ${project.pdc.iobanks.length}`] : []),
     ] : []),
+    ...(project.projectType === 'nonproject' ? [
+      `// Mode: Non-project (${comment(project.nonProjectMode || 'directory')})`,
+      `// Source root: ${slash(project.root)}`,
+    ] : []),
     `// Part: ${comment(project.part)}`,
     `// XPR-recorded Vivado version: ${comment(project.vivadoVersion)} (not the installed tool version).`,
     `// Exported at (ISO 8601 with timezone): ${comment(options.exportedAt || new Date().toISOString())}`,
@@ -1806,4 +2024,4 @@ function filelist(project, baseDirectory, options = {}) {
   return `${lines.join('\n')}\n`;
 }
 
-module.exports = { loadProject, resolveXprPath, resolveLiberoPath, filelist, parseLpf, parsePdc, parsePrjx };
+module.exports = { loadProject, loadNonProject, collectNonProjectFiles, resolveXprPath, resolveLiberoPath, filelist, parseLpf, parsePdc, parsePrjx };
