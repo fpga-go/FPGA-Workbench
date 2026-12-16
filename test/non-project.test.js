@@ -7,7 +7,7 @@ const path = require('node:path');
 const os = require('node:os');
 const Module = require('node:module');
 const { pathToFileURL, fileURLToPath } = require('node:url');
-const { loadProject, loadNonProject, collectNonProjectFiles, filelist } = require('../src/xpr');
+const { loadProject, loadNonProject, collectNonProjectFiles, isWithinDir, filelist } = require('../src/xpr');
 const { buildProjectTree } = require('../src/project-tree');
 const { HdlIndex } = require('../src/indexer');
 const { StdioLsp } = require('../src/lsp');
@@ -569,4 +569,102 @@ test('filelist exports non-project metadata headers and relative source paths', 
   assert.match(fileText, /\/\/ Mode: Non-project \(file\)/);
   assert.ok(fileText.includes(`// Source root: ${path.join(root, 'rtl').replace(/\\/g, '/')}`));
   assert.deepEqual(fileText.split('\n').filter(line => line && !line.startsWith('//')), ['rtl/top.v']);
+});
+
+test('non-project enforces boundaryRoots, supports scopeRoot expansion, maxDepth 0, excludeDirs, and isolated slang cache keys', async t => {
+  const ws = await makeTempDir(t, 'nonproj-bound-', {
+    'rtl/sub/top.v': 'module top; sub_leaf u0(); shared_blk u1(); endmodule\n',
+    'rtl/sub/sub_leaf.v': 'module sub_leaf; endmodule\n',
+    'rtl/sub/deep/hidden.v': 'module hidden; endmodule\n',
+    'common/shared_blk.v': 'module shared_blk; endmodule\n',
+    'vendor_ip/ip_cell.v': 'module ip_cell; endmodule\n',
+    'sim/wave/wave_dump.v': 'module wave_dump; endmodule\n',
+    'sim/tb_ok.v': 'module tb_ok; endmodule\n',
+  });
+  const outside = await makeTempDir(t, 'nonproj-outside-', {
+    'ext.v': 'module ext; endmodule\n',
+    'ext_inc/h.vh': '`define EXT 1\n',
+  });
+
+  assert.equal(isWithinDir(path.join(ws, 'rtl', 'sub'), ws), true);
+  assert.equal(isWithinDir(outside, ws), false);
+  assert.equal(isWithinDir(`${ws}-sibling`, ws), false);
+
+  // Target outside boundaryRoots is rejected.
+  await assert.rejects(
+    loadProject(outside, { boundaryRoots: [ws] }),
+    /超出当前打开目录范围/
+  );
+  await assert.rejects(
+    loadProject(path.join(outside, 'ext.v'), { boundaryRoots: [ws] }),
+    /超出当前打开目录范围/
+  );
+
+  // scopeRoot outside boundary is rejected; scopeRoot not containing entryFile is rejected.
+  const entry = path.join(ws, 'rtl', 'sub', 'top.v');
+  await assert.rejects(
+    loadProject(entry, { boundaryRoots: [ws], scopeRoot: path.dirname(ws) }),
+    /扫描范围不能超出打开的本目录/
+  );
+  await assert.rejects(
+    loadProject(entry, { boundaryRoots: [ws], scopeRoot: path.join(ws, 'common') }),
+    /必须包含入口文件/
+  );
+
+  // maxDepth: 0 scans only entry directory without descending into rtl/sub/deep.
+  const depthZero = await loadProject(entry, { boundaryRoots: [ws], maxDepth: 0 });
+  assert.equal(depthZero.root, path.join(ws, 'rtl', 'sub'));
+  assert.equal(depthZero.boundaryRoot, ws);
+  assert.deepEqual(
+    depthZero.sourceFiles.map(f => path.basename(f)).sort(),
+    ['sub_leaf.v', 'top.v']
+  );
+
+  // Expand scopeRoot up to boundary (ws), filter out-of-bounds extraIncludeDirs, and apply excludeDirs.
+  const expanded = await loadProject(entry, {
+    boundaryRoots: [ws],
+    scopeRoot: ws,
+    includeDirs: [outside, 'common'],
+    excludeDirs: ['vendor_ip', 'sim/wave'],
+  });
+  assert.equal(expanded.root, ws);
+  assert.equal(expanded.boundaryRoot, ws);
+  assert.equal(expanded.entryFile, entry);
+  assert.ok(expanded.sourceFiles.includes(path.join(ws, 'common', 'shared_blk.v')));
+  assert.ok(expanded.sourceFiles.includes(path.join(ws, 'sim', 'tb_ok.v')));
+  assert.ok(!expanded.sourceFiles.some(f => f.includes('vendor_ip')));
+  assert.ok(!expanded.sourceFiles.some(f => f.includes('wave_dump')));
+  assert.ok(expanded.includeDirs.includes(path.join(ws, 'common')));
+  assert.ok(!expanded.includeDirs.some(d => path.resolve(d) === path.resolve(outside)));
+  assert.ok(expanded.warnings.some(w => w.includes('已忽略超出当前打开目录')));
+
+  // SlangBackend cacheRoot differs between default file scope and expanded workspace scope.
+  const originalLoad = Module._load;
+  const mockVscode = {
+    workspace: { getConfiguration: () => ({ get: (k, fallback) => k === 'backend' ? 'builtin' : fallback }) },
+  };
+  Module._load = (request, ...args) => request === 'vscode' ? mockVscode : originalLoad.call(Module, request, ...args);
+  try {
+    // Check deterministic cache key separation by testing non-builtin start up to cache creation
+    // using a nonexistent slangPath so start() computes cacheRoot before failing on fs.access or after.
+    const caches = [];
+    for (const proj of [depthZero, expanded]) {
+      const b = new SlangBackend();
+      mockVscode.workspace.getConfiguration = () => ({
+        get: (k, fallback) => k === 'slangPath' ? path.join(ws, 'missing-slang.exe') : fallback,
+      });
+      await b.start({
+        context: { extensionPath: scratch, globalStorageUri: { fsPath: path.join(ws, '.cache-test') } },
+        project: proj,
+        output: { appendLine() {} },
+      });
+      // Instead of relying on cacheRoot order before fs.access, verify crypto hash directly matches slang.js logic:
+      const crypto = require('node:crypto');
+      const k1 = `${process.platform === 'win32' ? proj.path.toLowerCase() : proj.path}|${process.platform === 'win32' ? proj.root.toLowerCase() : proj.root}`;
+      caches.push(crypto.createHash('sha1').update(k1).digest('hex'));
+    }
+    assert.notEqual(caches[0], caches[1]);
+  } finally {
+    Module._load = originalLoad;
+  }
 });

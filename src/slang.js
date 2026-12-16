@@ -248,7 +248,10 @@ class SlangBackend {
     try {
       if (configured && !path.isAbsolute(configured)) throw new Error('slangPath 必须是绝对路径。');
       await fs.access(executable);
-      const hash = crypto.createHash('sha1').update(canonical(project.path)).digest('hex');
+      const cacheKey = project.projectType === 'nonproject' && project.root
+        ? `${canonical(project.path)}|${canonical(project.root)}`
+        : canonical(project.path);
+      const hash = crypto.createHash('sha1').update(cacheKey).digest('hex');
       const root = this.cacheRoot = path.join(context.globalStorageUri.fsPath, hash);
       await fs.mkdir(path.join(root, '.slang', 'local'), { recursive: true });
       const build = path.join(root, 'project.f');

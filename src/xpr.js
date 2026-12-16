@@ -1589,8 +1589,22 @@ function isNonProjectSimFile(relativePath) {
 
 async function collectNonProjectFiles(rootDir, options = {}) {
   const resolvedRoot = path.resolve(rootDir);
-  const maxDepth = Number.isInteger(options.maxDepth) && options.maxDepth >= 0 ? options.maxDepth : NON_PROJECT_MAX_DEPTH;
-  const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles >= 0 ? options.maxFiles : NON_PROJECT_MAX_FILES;
+  const maxDepth = Number.isInteger(options.maxDepth) && options.maxDepth >= 0 ? Math.min(options.maxDepth, 32) : NON_PROJECT_MAX_DEPTH;
+  const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles >= 1 ? Math.min(options.maxFiles, 50000) : NON_PROJECT_MAX_FILES;
+  const excludeRules = array(options.excludeDirs)
+    .map(item => String(item || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))
+    .filter(rule => rule && rule !== '.' && rule !== '..')
+    .map(rule => ({
+      isPath: rule.includes('/'),
+      value: process.platform === 'win32' ? rule.toLowerCase() : rule,
+    }));
+  const isExcluded = (entryName, fullPath) => {
+    if (!excludeRules.length) return false;
+    const nameKey = process.platform === 'win32' ? entryName.toLowerCase() : entryName;
+    const rel = path.relative(resolvedRoot, fullPath).replace(/\\/g, '/');
+    const relKey = process.platform === 'win32' ? rel.toLowerCase() : rel;
+    return excludeRules.some(rule => rule.isPath ? (relKey === rule.value || relKey.startsWith(`${rule.value}/`)) : nameKey === rule.value);
+  };
   const files = [];
   const includeHintDirs = [];
   let truncated = false;
@@ -1604,7 +1618,7 @@ async function collectNonProjectFiles(rootDir, options = {}) {
       if (truncated) return;
       const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
-        if (NON_PROJECT_SKIP_DIRS.test(entry.name)) continue;
+        if (NON_PROJECT_SKIP_DIRS.test(entry.name) || isExcluded(entry.name, fullPath)) continue;
         if (/^(inc|include|includes|hdr|headers)$/i.test(entry.name)) {
           includeHintDirs.push(fullPath);
         }
@@ -1624,6 +1638,14 @@ async function collectNonProjectFiles(rootDir, options = {}) {
 
   await walk(resolvedRoot, 0);
   return { files, includeHintDirs: unique(includeHintDirs), truncated };
+}
+
+function isWithinDir(targetPath, baseDir) {
+  if (!targetPath || !baseDir) return false;
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedBase = path.resolve(baseDir);
+  const rel = path.relative(resolvedBase, resolvedTarget);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 async function inferNonProjectTop(sourceFiles, entryFile) {
@@ -1672,24 +1694,44 @@ async function inferNonProjectTop(sourceFiles, entryFile) {
 async function loadNonProject(targetPath, options = {}) {
   const resolvedTarget = path.resolve(targetPath);
   const stat = await fs.stat(resolvedTarget);
-  let root;
+  let defaultRoot;
   let entryFile = null;
   let nonProjectMode;
   if (stat.isDirectory()) {
-    root = resolvedTarget;
+    defaultRoot = resolvedTarget;
     nonProjectMode = 'directory';
   } else if (stat.isFile() && HDL_EXTENSIONS.has(path.extname(resolvedTarget).toLowerCase())) {
-    root = path.dirname(resolvedTarget);
+    defaultRoot = path.dirname(resolvedTarget);
     entryFile = resolvedTarget;
     nonProjectMode = 'file';
   } else {
     throw new Error(`非工程模式仅支持源码目录或 HDL 源文件（.v/.sv/.vh/.svh/.vhd/.vhdl）：${resolvedTarget}`);
   }
 
-  const collected = await collectNonProjectFiles(root, options);
+  const boundaries = unique([
+    ...array(options.boundaryRoots),
+    ...(options.boundaryRoot ? [options.boundaryRoot] : []),
+  ].filter(v => typeof v === 'string' && v.trim()).map(v => path.resolve(v)));
+  const matchedBoundaries = boundaries.filter(b => isWithinDir(resolvedTarget, b)).sort((a, b) => b.length - a.length);
+  if (boundaries.length && !matchedBoundaries.length) {
+    throw new Error(`非工程模式目标超出当前打开目录范围：${resolvedTarget}（最大范围：${boundaries.join('、')}）`);
+  }
+  const boundary = matchedBoundaries[0];
+  const root = options.scopeRoot ? path.resolve(options.scopeRoot) : defaultRoot;
+  if (boundary && !isWithinDir(root, boundary)) {
+    throw new Error(`非工程模式扫描范围不能超出打开的本目录：${root}（最大范围：${boundary}）`);
+  }
+  if (entryFile && !isWithinDir(entryFile, root)) {
+    throw new Error(`非工程模式扫描范围必须包含入口文件：${entryFile}`);
+  }
+  const boundaryRoot = boundary || root;
+
+  const maxDepth = Number.isInteger(options.maxDepth) && options.maxDepth >= 0 ? Math.min(options.maxDepth, 32) : NON_PROJECT_MAX_DEPTH;
+  const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles >= 1 ? Math.min(options.maxFiles, 50000) : NON_PROJECT_MAX_FILES;
+  const excludeDirs = array(options.excludeDirs).filter(v => typeof v === 'string' && v.trim()).map(v => v.trim());
+  const collected = await collectNonProjectFiles(root, { maxDepth, maxFiles, excludeDirs });
   const warnings = [];
   if (collected.truncated) {
-    const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles >= 0 ? options.maxFiles : NON_PROJECT_MAX_FILES;
     warnings.push(`源码目录文件数超过上限（${maxFiles}），已截断部分文件。`);
   }
   const collectedFiles = [...collected.files];
@@ -1740,8 +1782,14 @@ async function loadNonProject(targetPath, options = {}) {
   }
   for (const dir of array(options.includeDirs)) {
     if (!dir || !String(dir).trim()) continue;
-    try { includeDirs.push(resolveXprPath(String(dir).trim(), refPath)); }
-    catch (error) { warnings.push(error.message); }
+    try {
+      const resolvedDir = resolveXprPath(String(dir).trim(), refPath);
+      if (boundary && !isWithinDir(resolvedDir, boundary)) {
+        warnings.push(`非工程模式已忽略超出当前打开目录的 include 路径：${resolvedDir}（最大范围：${boundary}）`);
+        continue;
+      }
+      includeDirs.push(resolvedDir);
+    } catch (error) { warnings.push(error.message); }
   }
 
   const defines = [];
@@ -1764,11 +1812,14 @@ async function loadNonProject(targetPath, options = {}) {
   return {
     path: resolvedTarget,
     root,
+    boundaryRoot,
+    scopeRoot: root,
     name: path.basename(root) || root,
     part: '',
     vivadoVersion: '',
     projectType: 'nonproject',
     nonProjectMode,
+    nonProjectConfig: { maxDepth, maxFiles, excludeDirs },
     entryFile,
     top,
     filesets,
@@ -2024,4 +2075,4 @@ function filelist(project, baseDirectory, options = {}) {
   return `${lines.join('\n')}\n`;
 }
 
-module.exports = { loadProject, loadNonProject, collectNonProjectFiles, resolveXprPath, resolveLiberoPath, filelist, parseLpf, parsePdc, parsePrjx };
+module.exports = { loadProject, loadNonProject, collectNonProjectFiles, isWithinDir, resolveXprPath, resolveLiberoPath, filelist, parseLpf, parsePdc, parsePrjx };

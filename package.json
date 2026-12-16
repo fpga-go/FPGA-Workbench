@@ -2,7 +2,7 @@
   "name": "fpga-workbench",
   "displayName": "FPGA Workbench · 工程导航",
   "description": "任意目录打开文件夹，选中工程文件，剩下的交给我吧。",
-  "version": "0.2.41",
+  "version": "0.2.42",
   "publisher": "fpga-go",
   "icon": "media/fpga-go-marketplace.png",
   "galleryBanner": {
@@ -116,6 +116,12 @@
         "title": "非工程模式：打开源码目录或文件",
         "category": "FPGA",
         "icon": "$(folder-library)"
+      },
+      {
+        "command": "fpgaWorkbench.setNonProjectScope",
+        "title": "非工程模式：设置扫描范围",
+        "category": "FPGA",
+        "icon": "$(target)"
       },
       {
         "command": "fpgaWorkbench.switchProject",
@@ -273,14 +279,19 @@
           "group": "navigation@1"
         },
         {
-          "command": "fpgaWorkbench.closeProject",
-          "when": "view == fpgaWorkbench.files && fpgaWorkbench.hasProject",
-          "group": "navigation@3"
+          "command": "fpgaWorkbench.setNonProjectScope",
+          "when": "view == fpgaWorkbench.files && fpgaWorkbench.loaded && fpgaWorkbench.nonProject",
+          "group": "navigation@2"
         },
         {
           "command": "fpgaWorkbench.refresh",
           "when": "view == fpgaWorkbench.files && fpgaWorkbench.hasProject",
-          "group": "navigation@2"
+          "group": "navigation@3"
+        },
+        {
+          "command": "fpgaWorkbench.closeProject",
+          "when": "view == fpgaWorkbench.files && fpgaWorkbench.hasProject",
+          "group": "navigation@4"
         },
         {
           "command": "fpgaWorkbench.selectFileset",
@@ -305,6 +316,11 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "fpgaWorkbench.setNonProjectScope",
+          "when": "view == fpgaWorkbench.files && viewItem == fpgaWorkbench.project && fpgaWorkbench.nonProject",
+          "group": "project@0"
+        },
         {
           "command": "fpgaWorkbench.switchProject",
           "when": "view == fpgaWorkbench.files && viewItem == fpgaWorkbench.project",
@@ -770,6 +786,28 @@
           "type": "boolean",
           "default": true,
           "description": "在实例化模板中显示端口方向和类型注释。"
+        },
+        "fpgaWorkbench.nonProject.maxDepth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32,
+          "default": 10,
+          "description": "非工程模式最大递归子目录深度（0 仅扫描当前目录）。"
+        },
+        "fpgaWorkbench.nonProject.maxFiles": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50000,
+          "default": 5000,
+          "description": "非工程模式最多索引的源码与约束文件数。"
+        },
+        "fpgaWorkbench.nonProject.excludeDirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "非工程模式额外排除的目录名或相对路径，例如 backup、sim/wave。"
         }
       }
     },

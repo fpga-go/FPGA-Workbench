@@ -13,6 +13,18 @@ const {LintView} = require('./lint-view');
 const {CandidatePages} = require('./candidates');
 const key = p => process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
 const slash = p => p.replace(/\\/g, '/');
+const withinDir = (targetPath, baseDir) => {
+  if (!targetPath || !baseDir) return false;
+  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+};
+const workspaceRoots = () => (vscode.workspace.workspaceFolders || []).map(f => f?.uri?.fsPath).filter(Boolean).map(p => path.resolve(p));
+const findWorkspaceBoundary = targetPath => {
+  const matches = workspaceRoots().filter(root => withinDir(targetPath, root));
+  if (!matches.length) return undefined;
+  matches.sort((a, b) => b.length - a.length);
+  return matches[0];
+};
 const isVhdl = p => /\.vhdl?$/i.test(p || '');
 const isVhdlMod = m => Boolean(m && (m.vhdl || isVhdl(m.path)));
 const sameModName = (a, b, vhdl) => vhdl ? String(a || '').toLowerCase() === String(b || '').toLowerCase() : a === b;
@@ -49,6 +61,7 @@ class Workbench {
     this.sourceRevision = 0;
     this.disposed = false;
     this.project = undefined;
+    this.nonProjectScope = undefined;
     this.hierCacheMode = '';
     this.hierRoots = undefined;
     this.selectedHierNode = undefined;
@@ -81,7 +94,7 @@ class Workbench {
       vscode.workspace.onDidOpenTextDocument(d=>this.changedDocument(d)),
       vscode.workspace.onDidCloseTextDocument(d=>this.closedDocument(d)),
       vscode.workspace.onDidChangeConfiguration(e=> {
-        if(['backend','slangPath','sourceEncoding','includeSimulation','extraIncludeDirs','extraDefines','watchFiles']
+        if(['backend','slangPath','sourceEncoding','includeSimulation','extraIncludeDirs','extraDefines','watchFiles','nonProject.maxDepth','nonProject.maxFiles','nonProject.excludeDirs']
           .some(name=>e.affectsConfiguration(`fpgaWorkbench.${name}`))) this.scheduleRefresh();
       }),
       vscode.workspace.onDidChangeWorkspaceFolders(()=>this.fireTreeChange()),
@@ -117,7 +130,7 @@ class Workbench {
     if(options.icon) item.iconPath = new vscode.ThemeIcon(options.icon);
     return item;
   }
-  async selectProject(uri) {
+  async selectProject(uri, options = {}) {
     if (!uri) {
       const revision = this.revision;
       const picked = await vscode.window.showOpenDialog({
@@ -143,13 +156,22 @@ class Workbench {
           ? uri.resourceUri.fsPath
           : undefined;
     if (!xpr) return;
-    this.fileset = undefined; this.top = undefined;
+    this.fileset = undefined; this.top = undefined; this.nonProjectScope = options.scopeRoot;
     const loading = this.load(xpr), revision = this.revision;
     if(!await loading || !this.isCurrent(revision)) return;
     const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(xpr)) || vscode.workspace.workspaceFolders?.[0];
+    const scopeRoot = this.project?.projectType === 'nonproject' ? this.project.root : undefined;
     // Issue state writes together so a later close cannot be followed by an old write.
     await Promise.all([
-      this.context.workspaceState.update('project', {absolutePath:xpr,workspaceUri:folder?.uri.toString(),relativePath:folder ? path.relative(folder.uri.fsPath,xpr) : undefined}),
+      this.context.workspaceState.update('project', {
+        absolutePath:xpr,
+        workspaceUri:folder?.uri.toString(),
+        relativePath:folder ? path.relative(folder.uri.fsPath,xpr) : undefined,
+        ...(scopeRoot ? {
+          scopeRoot,
+          scopeRelativePath: folder ? path.relative(folder.uri.fsPath, scopeRoot) : undefined,
+        } : {}),
+      }),
       this.context.workspaceState.update('fileset',undefined),
       this.context.workspaceState.update('top',undefined),
       vscode.commands.executeCommand('workbench.view.extension.fpgaWorkbench')
@@ -163,16 +185,25 @@ class Workbench {
         : uri?.resourceUri?.fsPath && (!uri.resourceUri.scheme || uri.resourceUri.scheme === 'file')
           ? uri.resourceUri.fsPath
           : undefined;
-    if (direct) return this.selectProject(direct);
+    const roots = workspaceRoots();
+    if (direct) {
+      if (roots.length && !findWorkspaceBoundary(direct)) {
+        (vscode.window.showWarningMessage || vscode.window.showInformationMessage)(`非工程模式范围不能超出当前打开的本目录（${roots.join('、')}）。`);
+        return;
+      }
+      return this.selectProject(direct);
+    }
     const revision = this.revision;
     const items = [];
     const activeDoc = vscode.window.activeTextEditor?.document;
-    if (activeDoc?.uri?.scheme === 'file' && /\.(v|sv|vh|svh|vhd|vhdl)$/i.test(activeDoc.uri.fsPath)) {
+    const activeHdl = activeDoc?.uri?.scheme === 'file' && /\.(v|sv|vh|svh|vhd|vhdl)$/i.test(activeDoc.uri.fsPath);
+    const activeBoundary = activeHdl ? findWorkspaceBoundary(activeDoc.uri.fsPath) : undefined;
+    if (activeHdl && (!roots.length || activeBoundary)) {
       items.push({
         label: '$(file-code) 使用当前文件所在目录',
         description: path.dirname(activeDoc.uri.fsPath),
-        action: 'dir',
-        target: path.dirname(activeDoc.uri.fsPath)
+        action: 'activeFile',
+        target: activeDoc.uri.fsPath
       });
     }
     for (const folder of (vscode.workspace.workspaceFolders || []).slice(0, 5)) {
@@ -185,31 +216,45 @@ class Workbench {
       });
     }
     items.push(
-      { label: '$(folder-opened) 选择源码目录...', description: '递归归类目录下的 HDL 与约束文件', action: 'pickDir' },
-      { label: '$(file-code) 选择 HDL 源文件...', description: '选中 .v/.sv/.vh/.svh/.vhd/.vhdl 并索引所在目录', action: 'pickFile' }
+      { label: '$(folder-opened) 选择源码目录...', description: roots.length ? '在当前打开目录内选择子目录' : '递归归类目录下的 HDL 与约束文件', action: 'pickDir' },
+      { label: '$(file-code) 选择 HDL 源文件...', description: roots.length ? '在本目录内选中 HDL 文件（默认扫描其所在目录）' : '选中 .v/.sv/.vh/.svh/.vhd/.vhdl 并索引所在目录', action: 'pickFile' }
     );
     const picked = await vscode.window.showQuickPick(items, { title: '非工程模式：选择源码目录或 HDL 文件' });
     if (!picked || !this.isCurrent(revision)) return;
     let target = picked.target;
+    const defaultFolderUri = activeBoundary ? vscode.Uri.file(activeBoundary) : vscode.workspace.workspaceFolders?.[0]?.uri;
     if (picked.action === 'pickDir') {
       const chosen = await vscode.window.showOpenDialog({
         title: '选择源码目录（非工程模式）',
         canSelectFiles: false,
         canSelectFolders: true,
-        canSelectMany: false
+        canSelectMany: false,
+        ...(defaultFolderUri ? { defaultUri: defaultFolderUri } : {})
       });
       if (!chosen?.length || !this.isCurrent(revision)) return;
       target = chosen[0].fsPath;
+      if (roots.length && !findWorkspaceBoundary(target)) {
+        (vscode.window.showWarningMessage || vscode.window.showInformationMessage)(`所选目录超出当前打开的本目录范围（${roots.join('、')}）。`);
+        return;
+      }
     } else if (picked.action === 'pickFile') {
+      const defaultFileUri = activeHdl && (!roots.length || activeBoundary)
+        ? vscode.Uri.file(path.dirname(activeDoc.uri.fsPath))
+        : defaultFolderUri;
       const chosen = await vscode.window.showOpenDialog({
         title: '选择 HDL 源文件（非工程模式）',
         canSelectFiles: true,
         canSelectFolders: false,
         canSelectMany: false,
-        filters: { 'HDL 源码 (.v, .sv, .vh, .svh, .vhd, .vhdl)': ['v', 'sv', 'vh', 'svh', 'vhd', 'vhdl'] }
+        filters: { 'HDL 源码 (.v, .sv, .vh, .svh, .vhd, .vhdl)': ['v', 'sv', 'vh', 'svh', 'vhd', 'vhdl'] },
+        ...(defaultFileUri ? { defaultUri: defaultFileUri } : {})
       });
       if (!chosen?.length || !this.isCurrent(revision)) return;
       target = chosen[0].fsPath;
+      if (roots.length && !findWorkspaceBoundary(target)) {
+        (vscode.window.showWarningMessage || vscode.window.showInformationMessage)(`所选文件超出当前打开的本目录范围（${roots.join('、')}）。`);
+        return;
+      }
     }
     if (!target) return;
     await this.selectProject(target);
@@ -219,6 +264,113 @@ class Workbench {
         await vscode.window.showTextDocument(vscode.Uri.file(target), { preview: false });
       }
     }
+  }
+  async setNonProjectScope() {
+    if (this.project?.projectType !== 'nonproject') {
+      vscode.window.showInformationMessage('请先以非工程模式打开目录或 HDL 文件后再设置扫描范围。');
+      return;
+    }
+    const revision = this.revision;
+    const cfg = this.config();
+    const boundary = this.project.boundaryRoot || findWorkspaceBoundary(this.project.root) || this.project.root;
+    const anchorDir = this.project.entryFile ? path.dirname(this.project.entryFile) : this.project.root;
+    const dirs = [];
+    const seen = new Set();
+    const pushDir = dir => {
+      if (!dir || !withinDir(dir, boundary)) return;
+      const k = key(dir);
+      if (seen.has(k)) return;
+      seen.add(k);
+      dirs.push(path.resolve(dir));
+    };
+    let cur = path.resolve(anchorDir);
+    for (let level = 0; level < 32 && withinDir(cur, boundary); level++) {
+      pushDir(cur);
+      if (key(cur) === key(boundary)) break;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    pushDir(this.project.root);
+    pushDir(boundary);
+
+    const items = dirs.map(dir => {
+      const isCurrent = key(dir) === key(this.project.root);
+      const isBoundary = key(dir) === key(boundary);
+      const isEntryDir = Boolean(this.project.entryFile && key(dir) === key(path.dirname(this.project.entryFile)));
+      const relFromBoundary = slash(path.relative(boundary, dir));
+      const labelName = relFromBoundary ? relFromBoundary : (path.basename(boundary) || boundary);
+      const tags = [
+        isCurrent ? '当前范围' : '',
+        isBoundary ? '打开的本目录（最大范围）' : '',
+        isEntryDir ? '当前文件目录' : '',
+      ].filter(Boolean);
+      return {
+        label: `$(folder) ${labelName}`,
+        description: tags.join(' · ') || '上级子目录',
+        detail: dir,
+        action: 'scope',
+        target: dir,
+      };
+    });
+    const excludeCount = (cfg.get('nonProject.excludeDirs', []) || []).length;
+    items.push(
+      {
+        label: '$(folder-opened) 选择本目录内的其他子目录...',
+        description: `最大范围：${path.basename(boundary) || boundary}`,
+        action: 'pickSubdir',
+      },
+      {
+        label: '$(settings-gear) 配置扫描深度、文件上限与排除目录...',
+        description: `深度 ${cfg.get('nonProject.maxDepth', 10)} · 文件上限 ${cfg.get('nonProject.maxFiles', 5000)} · 排除 ${excludeCount} 项`,
+        action: 'openSettings',
+      }
+    );
+
+    const picked = await vscode.window.showQuickPick(items, {
+      title: `非工程模式扫描范围（最大范围：${path.basename(boundary) || boundary}）`,
+      matchOnDescription: true,
+      matchOnDetail: true,
+    });
+    if (!picked || !this.isCurrent(revision)) return;
+    if (picked.action === 'openSettings') {
+      await vscode.commands.executeCommand('workbench.action.openSettings', 'fpgaWorkbench.nonProject');
+      return;
+    }
+    let nextScope = picked.target;
+    if (picked.action === 'pickSubdir') {
+      const chosen = await vscode.window.showOpenDialog({
+        title: `选择扫描范围（不超过 ${path.basename(boundary) || boundary}）`,
+        canSelectFiles: false,
+        canSelectFolders: true,
+        canSelectMany: false,
+        defaultUri: vscode.Uri.file(boundary),
+      });
+      if (!chosen?.length || !this.isCurrent(revision)) return;
+      nextScope = chosen[0].fsPath;
+      if (!withinDir(nextScope, boundary)) {
+        (vscode.window.showWarningMessage || vscode.window.showInformationMessage)(`所选目录超出当前打开的本目录范围（${boundary}）。`);
+        return;
+      }
+    }
+    if (!nextScope || !withinDir(nextScope, boundary)) return;
+    const keepEntry = Boolean(this.project.entryFile && withinDir(this.project.entryFile, nextScope));
+    const nextTarget = keepEntry ? this.project.entryFile : path.resolve(nextScope);
+    this.nonProjectScope = path.resolve(nextScope);
+    const loading = this.load(nextTarget), loadRevision = this.revision;
+    if (!await loading || !this.isCurrent(loadRevision)) return;
+    const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(nextTarget)) || vscode.workspace.workspaceFolders?.[0];
+    const scopeRoot = this.project?.projectType === 'nonproject' ? this.project.root : undefined;
+    await this.context.workspaceState.update('project', {
+      absolutePath: nextTarget,
+      workspaceUri: folder?.uri.toString(),
+      relativePath: folder ? path.relative(folder.uri.fsPath, nextTarget) : undefined,
+      ...(scopeRoot ? {
+        scopeRoot,
+        scopeRelativePath: folder ? path.relative(folder.uri.fsPath, scopeRoot) : undefined,
+      } : {}),
+    });
+    return this.project;
   }
   async restore() {
     const revision = this.revision;
@@ -230,9 +382,21 @@ class Workbench {
       if(!p) continue;
       try {await fs.access(p);} catch {continue;}
       if(!this.isCurrent(revision)) return;
+      let restoredScope;
+      if (saved.scopeRoot || saved.scopeRelativePath !== undefined) {
+        const scopeCandidates = folder && saved.scopeRelativePath !== undefined
+          ? [path.resolve(folder.uri.fsPath, saved.scopeRelativePath), saved.scopeRoot]
+          : [saved.scopeRoot];
+        for (const sc of scopeCandidates) {
+          if (!sc) continue;
+          try { await fs.access(sc); restoredScope = sc; break; } catch {}
+        }
+      }
+      this.nonProjectScope = restoredScope;
       await this.load(p); return;
     }
     if(!this.isCurrent(revision)) return;
+    this.nonProjectScope = undefined;
     this.status.text = '$(warning) FPGA: 工程路径已失效';
     this.output.appendLine('保存的工程或源码路径不存在，请重新选择。');
   }
@@ -255,7 +419,17 @@ class Workbench {
       return vscode.window.withProgress({location:{viewId:'fpgaWorkbench.files'},title:'读取 FPGA 工程'},async()=> {
         await this.backend.stop();
         if(!current()) return false;
-        const project = await loadProject(xpr,{fileset,includeSimulation:cfg.get('includeSimulation'),includeDirs:cfg.get('extraIncludeDirs'),defines:cfg.get('extraDefines')});
+        const project = await loadProject(xpr,{
+          fileset,
+          includeSimulation:cfg.get('includeSimulation'),
+          includeDirs:cfg.get('extraIncludeDirs'),
+          defines:cfg.get('extraDefines'),
+          boundaryRoots:workspaceRoots(),
+          scopeRoot:this.nonProjectScope,
+          maxDepth:cfg.get('nonProject.maxDepth'),
+          maxFiles:cfg.get('nonProject.maxFiles'),
+          excludeDirs:cfg.get('nonProject.excludeDirs')
+        });
         if(!current()) return false;
         const encoding = cfg.get('sourceEncoding','auto');
         const openByKey = new Map();
@@ -289,11 +463,15 @@ class Workbench {
         const index = new HdlIndex();
         index.updateBatch(batchEntries);
         this.project = project; this.index = index; this.texts = texts;
+        this.nonProjectScope = project.projectType === 'nonproject' ? project.root : undefined;
         this.dirtyDocs.clear();
         this.members = newMembers;
         this.linting?.projectChanged(false);
         this.registerDocumentSymbols();
-        await vscode.commands.executeCommand('setContext','fpgaWorkbench.loaded',true);
+        await Promise.all([
+          vscode.commands.executeCommand('setContext','fpgaWorkbench.loaded',true),
+          vscode.commands.executeCommand('setContext','fpgaWorkbench.nonProject',project.projectType === 'nonproject')
+        ]);
         await this.updateEditorContext();
         if(!current()) return false;
         this.fireTreeChange();
@@ -344,18 +522,20 @@ class Workbench {
     this.status.text = '$(circuit-board) FPGA: 选择工程';this.status.tooltip = undefined;
     this.fileView.description = undefined;this.hierView.description = undefined;
     void vscode.commands.executeCommand('setContext','fpgaWorkbench.loaded',false);
+    void vscode.commands.executeCommand('setContext','fpgaWorkbench.nonProject',false);
     void this.updateEditorContext();
     this.change.fire();
   }
   async closeProject() {
     ++this.revision;
     this.clearTimers();this.clearWatchers();
-    this.fileset = undefined;this.top = undefined;
+    this.fileset = undefined;this.top = undefined;this.nonProjectScope = undefined;
     this.clearProjectView();
     this.linting?.reset();
     this.linting?.projectChanged(false);
     await Promise.all([
       vscode.commands.executeCommand('setContext','fpgaWorkbench.hasProject',false),
+      vscode.commands.executeCommand('setContext','fpgaWorkbench.nonProject',false),
       ...['project','fileset','top'].map(name=>this.context.workspaceState.update(name,undefined)),
       this.enqueue(()=>this.backend.stop())
     ]);
@@ -368,7 +548,8 @@ class Workbench {
     if (this.project.projectType === 'nonproject') {
       this.status.text = `$(circuit-board) ${this.project.name}（非工程）· ${backendLabel}`;
       const entryLine = this.project.entryFile ? `\n入口文件：${this.project.entryFile}` : '';
-      this.status.tooltip = `非工程模式：${this.project.root}${entryLine}\n${this.project.sourceFiles.length} 个源文件；${this.project.warnings.length} 条提示\n点击查看路径和索引状态`;
+      const boundaryLine = this.project.boundaryRoot ? `\n最大范围：${this.project.boundaryRoot}` : '';
+      this.status.tooltip = `非工程模式：${this.project.root}${entryLine}${boundaryLine}\n${this.project.sourceFiles.length} 个源文件；${this.project.warnings.length} 条提示\n点击查看路径和索引状态`;
     } else {
       this.status.text = `$(circuit-board) ${this.project.name} · ${backendLabel}`;
       this.status.tooltip = `${this.project.path}\n${this.project.sourceFiles.length} 个源文件；${this.project.warnings.length} 条提示\n点击查看路径和索引状态`;
@@ -419,6 +600,18 @@ class Workbench {
     }
     for(const dir of outsideRoot) patterns.push(new vscode.RelativePattern(dir,'*'));
     const skipDir = /^(?:\..*|node_modules|__pycache__|xsim\.dir|.*_tcr\.dir|.*\.runs|.*\.cache|.*\.hw|.*\.ip_user_files|syntmp|synwork|synlog)$/i;
+    const excludeRules = (this.config().get('nonProject.excludeDirs', []) || [])
+      .map(item => String(item || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))
+      .filter(rule => rule && rule !== '.' && rule !== '..')
+      .map(rule => ({ isPath: rule.includes('/'), value: process.platform === 'win32' ? rule.toLowerCase() : rule }));
+    const isCustomExcluded = dirsInRoot => {
+      if (!excludeRules.length || !dirsInRoot?.length) return false;
+      const relDir = dirsInRoot.join('/');
+      const relKey = process.platform === 'win32' ? relDir.toLowerCase() : relDir;
+      return excludeRules.some(rule => rule.isPath
+        ? (relKey === rule.value || relKey.startsWith(`${rule.value}/`))
+        : dirsInRoot.some(part => (process.platform === 'win32' ? part.toLowerCase() : part) === rule.value));
+    };
     const nonProjectExts = /\.(v|sv|vh|svh|vhd|vhdl|xdc|sdc|lpf|pdc|fdc|ndc|prf)$/i;
     const rootSegments = fsPath => {
       if(!isNonProject || !root) return undefined;
@@ -432,7 +625,7 @@ class Workbench {
       const change = (uri,type) => {
         const fileKey = key(uri.fsPath);
         const dirsInRoot = rootSegments(uri.fsPath);
-        if(dirsInRoot?.some(part=>skipDir.test(part))) return;
+        if(dirsInRoot?.some(part=>skipDir.test(part)) || isCustomExcluded(dirsInRoot)) return;
         const nonProjectStructuralChange = isNonProject && (type === 1 || type === 3) && nonProjectExts.test(uri.fsPath) && Boolean(dirsInRoot);
         if(!watchedKeys.has(fileKey) && !/\.(vh|svh)$/i.test(uri.fsPath) && !nonProjectStructuralChange) return;
         ++this.sourceRevision;
@@ -513,7 +706,7 @@ class Workbench {
     const root = isNonProject
       ? this.node(this.project.name,{children:true,contextValue:'fpgaWorkbench.project',
           description:relative ? `非工程 · ${relative}` : '非工程模式',
-          tooltip:`非工程模式：${this.project.root}${this.project.entryFile ? `\n入口文件：${this.project.entryFile}` : ''}\n工作区 → 目录：${relative || '.'}`,
+          tooltip:`非工程模式：${this.project.root}${this.project.entryFile ? `\n入口文件：${this.project.entryFile}` : ''}${this.project.boundaryRoot ? `\n最大范围：${this.project.boundaryRoot}` : ''}\n工作区 → 目录：${relative || '.'}`,
           icon:'folder-library',items:[]})
       : this.node(this.project.name,{children:true,contextValue:'fpgaWorkbench.project',description:relative,tooltip:`XPR: ${this.project.path}\n工作区 → XPR: ${relative}`,icon:'circuit-board',items:[]});
     const render = entry => {
@@ -1264,7 +1457,11 @@ class Workbench {
     const p=this.project;
     if(p.projectType === 'nonproject') {
       const entryLine = p.entryFile ? `\n入口文件：${p.entryFile}` : '';
-      this.output.appendLine(`\n模式：非工程模式（${p.nonProjectMode === 'file' ? '源文件入口' : '目录扫描'}）\n根目录：${p.root}${entryLine}\n顶层：${this.top || p.top || '自动'}\n后端：${this.backend.status || (this.backend.running?'slang':'结构索引')}\n源文件：${p.sourceFiles.length}\ninclude：${p.includeDirs.join('; ')}\n宏定义：${p.defines.join('; ')}`);
+      const boundaryLine = p.boundaryRoot ? `\n最大范围：${p.boundaryRoot}` : '';
+      const npCfg = p.nonProjectConfig || {};
+      const excludeText = npCfg.excludeDirs?.length ? npCfg.excludeDirs.join(', ') : '无';
+      const scopeLine = `\n扫描参数：maxDepth=${npCfg.maxDepth ?? 10}, maxFiles=${npCfg.maxFiles ?? 5000}, excludeDirs=${excludeText}`;
+      this.output.appendLine(`\n模式：非工程模式（${p.nonProjectMode === 'file' ? '源文件入口' : '目录扫描'}）\n扫描范围：${p.root}${entryLine}${boundaryLine}${scopeLine}\n顶层：${this.top || p.top || '自动'}\n后端：${this.backend.status || (this.backend.running?'slang':'结构索引')}\n源文件：${p.sourceFiles.length}\ninclude：${p.includeDirs.join('; ')}\n宏定义：${p.defines.join('; ')}`);
       for(const f of vscode.workspace.workspaceFolders || [])this.output.appendLine(`工作区 ${f.name} → 目录：${slash(path.relative(f.uri.fsPath,p.root)) || '.'}`);
     } else {
       const toolLabel = p.projectType === 'lattice' ? 'Diamond' : p.projectType === 'libero' ? 'Libero' : 'Vivado';
@@ -1310,7 +1507,7 @@ function activate(context) {
   const linting = new HdlLinter(vscode, () => app.project, {state: context.workspaceState,onDidChange:snapshot=>lintView.update(snapshot)});
   app.linting = linting;
   context.subscriptions.push(linting,lintView);
-  const commands={selectProject:u=>app.selectProject(u),openNonProject:u=>app.openNonProject(u),switchProject:u=>app.selectProject(typeof u === 'string' || (u?.scheme === 'file' && typeof u.fsPath === 'string') ? u : undefined),closeProject:()=>app.closeProject(),refresh:()=>app.refresh(),selectFileset:()=>app.chooseFileset(),selectTop:()=>app.chooseTop(),exportFilelist:()=>app.exportFilelist(),openFilelistSkill:()=>app.openFilelistSkill(),projectInfo:()=>app.info(),peekDefinition:()=>app.navigate(true),gotoDefinition:()=>app.navigate(false),parentConnections:()=>app.findReferences(),openLocation:(l,id)=>app.openLocation(l,id),openHierarchy:(p,id)=>app.openHierarchy(p,id)};
+  const commands={selectProject:u=>app.selectProject(u),openNonProject:u=>app.openNonProject(u),setNonProjectScope:()=>app.setNonProjectScope(),switchProject:u=>app.selectProject(typeof u === 'string' || (u?.scheme === 'file' && typeof u.fsPath === 'string') ? u : undefined),closeProject:()=>app.closeProject(),refresh:()=>app.refresh(),selectFileset:()=>app.chooseFileset(),selectTop:()=>app.chooseTop(),exportFilelist:()=>app.exportFilelist(),openFilelistSkill:()=>app.openFilelistSkill(),projectInfo:()=>app.info(),peekDefinition:()=>app.navigate(true),gotoDefinition:()=>app.navigate(false),parentConnections:()=>app.findReferences(),openLocation:(l,id)=>app.openLocation(l,id),openHierarchy:(p,id)=>app.openHierarchy(p,id)};
   commands.copyInstantiation = resource => app.copyInstantiation(resource);
   commands.insertInstantiation = () => app.insertInstantiation();
   for(const [name,handler] of Object.entries(commands)) context.subscriptions.push(vscode.commands.registerCommand(`fpgaWorkbench.${name}`,async(...args)=>{try{return await handler(...args);}catch(e){app.report(e);}}));

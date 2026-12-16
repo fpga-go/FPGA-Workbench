@@ -32,7 +32,7 @@ class Emitter {
 function harness(t, options = {}) {
   const h = {
     state: new Map(), contexts: new Map(), commands: new Map(), watchers: [], timers: new Map(),
-    loadCalls: [], starts: [], logs: [], infoMessages: [], errors: [], timerId: 0, executions: [],
+    loadCalls: [], starts: [], logs: [], infoMessages: [], warningMessages: [], errors: [], timerId: 0, executions: [],
     symbolRegistrations: [], backendChanges: [], openTextDocuments: [], quickPickCalls: [], openDialogCalls: [],
   };
   const disposable = () => ({ disposed: false, dispose() { this.disposed = true; } });
@@ -149,6 +149,7 @@ function harness(t, options = {}) {
       showSaveDialog: async () => undefined,
       showTextDocument: (...args) => h.showTextDocument(...args),
       showErrorMessage: message => h.errors.push(message),
+      showWarningMessage: message => { h.warningMessages.push(message); h.logs.push(message); },
       showInformationMessage: message => { h.infoMessages.push(message); h.logs.push(message); },
     },
     workspace: {
@@ -161,7 +162,13 @@ function harness(t, options = {}) {
           ? (options.watchFiles ?? true)
           : name === 'extraIncludeDirs'
             ? (options.extraIncludeDirs ?? [])
-            : fallback,
+            : name === 'nonProject.maxDepth'
+              ? (options.maxDepth ?? fallback)
+              : name === 'nonProject.maxFiles'
+                ? (options.maxFiles ?? fallback)
+                : name === 'nonProject.excludeDirs'
+                  ? (options.excludeDirs ?? fallback)
+                  : fallback,
       }),
       onDidChangeTextDocument: events.change.event,
       onDidOpenTextDocument: events.open.event,
@@ -251,12 +258,12 @@ function harness(t, options = {}) {
   return h;
 }
 
-test('package manifests expose openNonProject command, welcome entry, menus, version 0.2.41, and preserve grammars', timeout, () => {
+test('package manifests expose openNonProject, setNonProjectScope, nonProject settings, version 0.2.42, and preserve grammars', timeout, () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(path.join(rootDir, 'package-lock.json'), 'utf8'));
-  assert.equal(pkg.version, '0.2.41');
-  assert.equal(lock.version, '0.2.41');
-  assert.equal(lock.packages[''].version, '0.2.41');
+  assert.equal(pkg.version, '0.2.42');
+  assert.equal(lock.version, '0.2.42');
+  assert.equal(lock.packages[''].version, '0.2.42');
 
   const cmd = pkg.contributes.commands.find(c => c.command === 'fpgaWorkbench.openNonProject');
   assert.deepEqual(cmd, {
@@ -264,6 +271,14 @@ test('package manifests expose openNonProject command, welcome entry, menus, ver
     title: '非工程模式：打开源码目录或文件',
     category: 'FPGA',
     icon: '$(folder-library)',
+  });
+
+  const scopeCmd = pkg.contributes.commands.find(c => c.command === 'fpgaWorkbench.setNonProjectScope');
+  assert.deepEqual(scopeCmd, {
+    command: 'fpgaWorkbench.setNonProjectScope',
+    title: '非工程模式：设置扫描范围',
+    category: 'FPGA',
+    icon: '$(target)',
   });
 
   assert.equal(pkg.contributes.viewsWelcome.length, 1);
@@ -276,6 +291,16 @@ test('package manifests expose openNonProject command, welcome entry, menus, ver
   assert.ok(viewTitle.some(m => m.when === 'view == fpgaWorkbench.files && !fpgaWorkbench.hasProject' && m.group === 'navigation@2'));
   assert.ok(viewTitle.some(m => m.when === 'view == fpgaWorkbench.files && fpgaWorkbench.hasProject'));
 
+  const scopeTitle = pkg.contributes.menus['view/title'].find(m => m.command === 'fpgaWorkbench.setNonProjectScope');
+  assert.ok(scopeTitle);
+  assert.equal(scopeTitle.when, 'view == fpgaWorkbench.files && fpgaWorkbench.loaded && fpgaWorkbench.nonProject');
+  assert.equal(scopeTitle.group, 'navigation@2');
+
+  const scopeItemCtx = pkg.contributes.menus['view/item/context'].find(m => m.command === 'fpgaWorkbench.setNonProjectScope');
+  assert.ok(scopeItemCtx);
+  assert.equal(scopeItemCtx.when, 'view == fpgaWorkbench.files && viewItem == fpgaWorkbench.project && fpgaWorkbench.nonProject');
+  assert.equal(scopeItemCtx.group, 'project@0');
+
   const explorerCtx = pkg.contributes.menus['explorer/context'].find(m => m.command === 'fpgaWorkbench.openNonProject');
   assert.ok(explorerCtx);
   assert.equal(explorerCtx.when, 'explorerResourceIsFolder || resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i');
@@ -286,14 +311,22 @@ test('package manifests expose openNonProject command, welcome entry, menus, ver
   assert.equal(editorCtx.when, '!fpgaWorkbench.editorInProject && resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i');
   assert.equal(editorCtx.group, 'navigation@15');
 
+  const props = pkg.contributes.configuration.properties;
+  assert.equal(props['fpgaWorkbench.nonProject.maxDepth'].default, 10);
+  assert.equal(props['fpgaWorkbench.nonProject.maxFiles'].default, 5000);
+  assert.deepEqual(props['fpgaWorkbench.nonProject.excludeDirs'].default, []);
+
   assert.deepEqual(pkg.contributes.languages.map(l => l.id), ['verilog', 'systemverilog', 'vhdl', 'tcl', 'xdc', 'sdc', 'pdc', 'lpf']);
   assert.equal(pkg.contributes.grammars.length, 8);
 });
 
-test('openNonProject handles direct folder/file URIs, TreeItem resourceUri, and selectProject HDL filter', timeout, async t => {
-  const h = harness(t);
-  const folder = path.resolve('synthetic-nonproject', 'rtl_dir');
+test('openNonProject handles direct folder/file URIs inside workspace, rejects outside URIs, and selectProject HDL filter', timeout, async t => {
+  const ws = path.resolve('synthetic-nonproject', 'workspace');
+  const h = harness(t, { workspaceFolders: [ws] });
+  const folder = path.join(ws, 'rtl_dir');
   const file = path.join(folder, 'top.sv');
+  const outsideDir = path.resolve('synthetic-nonproject', 'outside_dir');
+  const outsideFile = path.join(outsideDir, 'ext.v');
 
   await h.commands.get('fpgaWorkbench.openNonProject')(h.vscode.Uri.file(folder));
   assert.equal(canonical(h.loadCalls.at(-1)), canonical(folder));
@@ -307,6 +340,12 @@ test('openNonProject handles direct folder/file URIs, TreeItem resourceUri, and 
   await h.commands.get('fpgaWorkbench.openNonProject')({ resourceUri: h.vscode.Uri.file(file) });
   assert.equal(canonical(h.loadCalls.at(-1)), canonical(file));
 
+  // Direct URI outside opened workspace folder is blocked
+  const callsBeforeOutside = h.loadCalls.length;
+  await h.commands.get('fpgaWorkbench.openNonProject')(h.vscode.Uri.file(outsideDir));
+  await h.commands.get('fpgaWorkbench.openNonProject')(h.vscode.Uri.file(outsideFile));
+  assert.equal(h.loadCalls.length, callsBeforeOutside);
+
   await h.app.selectProject({ resourceUri: h.vscode.Uri.file(folder) });
   assert.equal(canonical(h.loadCalls.at(-1)), canonical(folder));
 
@@ -319,16 +358,18 @@ test('openNonProject handles direct folder/file URIs, TreeItem resourceUri, and 
   assert.ok(entries.some(([, exts]) => Array.from(exts).includes('*')));
 });
 
-test('openNonProject QuickPick builds workspace/editor entries, supports pickDir/pickFile/cancel, and avoids reopening active file', timeout, async t => {
+test('openNonProject QuickPick enforces workspace bounds, picks active file dir, pickDir/pickFile/cancel, and avoids reopening active file', timeout, async t => {
   const wsList = Array.from({ length: 6 }, (_, i) => path.resolve('synthetic-nonproject', `ws_${i}`));
   const h = harness(t, { workspaceFolders: wsList });
-  const activeFile = path.resolve('synthetic-nonproject', 'active_dir', 'main.v');
-  const pickedDir = path.resolve('synthetic-nonproject', 'chosen_dir');
-  const pickedFile = path.resolve('synthetic-nonproject', 'chosen_file_dir', 'entry.sv');
+  const activeFile = path.join(wsList[0], 'active_dir', 'main.v');
+  const pickedDir = path.join(wsList[0], 'chosen_dir');
+  const pickedFile = path.join(wsList[0], 'chosen_file_dir', 'entry.sv');
+  const outsideDir = path.resolve('synthetic-nonproject', 'outside_dir');
+  const outsideFile = path.join(outsideDir, 'ext.v');
 
   h.vscode.window.activeTextEditor = { document: { uri: h.vscode.Uri.file(activeFile) } };
 
-  // 1. Choose active file directory
+  // 1. Choose active file directory (loads activeFile so entryFile & default file dir scope are preserved)
   h.quickPick = async items => {
     assert.equal(items[0].label, '$(file-code) 使用当前文件所在目录');
     assert.equal(items[0].description, path.dirname(activeFile));
@@ -339,11 +380,11 @@ test('openNonProject QuickPick builds workspace/editor entries, supports pickDir
     return items[0];
   };
   await h.app.openNonProject();
-  assert.equal(canonical(h.loadCalls.at(-1)), canonical(path.dirname(activeFile)));
+  assert.equal(canonical(h.loadCalls.at(-1)), canonical(activeFile));
   assert.equal(h.openTextDocuments.length, 0);
 
-  // 2. Choose workspace directory (when active editor is non-HDL, no active file item)
-  h.vscode.window.activeTextEditor = { document: { uri: h.vscode.Uri.file(path.resolve('notes.txt')) } };
+  // 2. Active editor outside workspace must NOT appear in QuickPick
+  h.vscode.window.activeTextEditor = { document: { uri: h.vscode.Uri.file(outsideFile) } };
   h.quickPick = async items => {
     assert.ok(!items.some(i => i.label === '$(file-code) 使用当前文件所在目录'));
     return items.find(i => i.label === '$(root-folder) 使用当前工作区目录');
@@ -351,8 +392,13 @@ test('openNonProject QuickPick builds workspace/editor entries, supports pickDir
   await h.app.openNonProject();
   assert.equal(canonical(h.loadCalls.at(-1)), canonical(wsList[0]));
 
-  // 3. pickDir
+  // 3. pickDir inside workspace succeeds; outside workspace is rejected
+  const countBeforeOutsidePick = h.loadCalls.length;
   h.quickPick = async items => items.find(i => i.action === 'pickDir');
+  h.openDialog = async () => [h.vscode.Uri.file(outsideDir)];
+  await h.app.openNonProject();
+  assert.equal(h.loadCalls.length, countBeforeOutsidePick);
+
   h.openDialog = async opts => {
     assert.equal(opts.canSelectFiles, false);
     assert.equal(opts.canSelectFolders, true);
@@ -363,13 +409,22 @@ test('openNonProject QuickPick builds workspace/editor entries, supports pickDir
   assert.equal(canonical(h.loadCalls.at(-1)), canonical(pickedDir));
   assert.equal(h.openTextDocuments.length, 0);
 
-  // 4. pickFile opens document when not active
+  // 4. pickFile outside workspace is rejected
+  const countBeforeOutsideFile = h.loadCalls.length;
+  h.quickPick = async items => items.find(i => i.action === 'pickFile');
+  h.openDialog = async () => [h.vscode.Uri.file(outsideFile)];
+  await h.app.openNonProject();
+  assert.equal(h.loadCalls.length, countBeforeOutsideFile);
+
+  // 5. pickFile inside workspace opens document when not active
   h.mockLoad = async target => ({
     projectType: 'nonproject',
     nonProjectMode: 'file',
     entryFile: path.resolve(target),
     path: path.resolve(target),
     root: path.dirname(path.resolve(target)),
+    boundaryRoot: wsList[0],
+    scopeRoot: path.dirname(path.resolve(target)),
     name: path.basename(path.dirname(path.resolve(target))),
     top: 'entry',
     filesets: [{ name: '设计源码', type: 'DesignSrcs', top: 'entry', srcSets: [] }],
@@ -395,18 +450,18 @@ test('openNonProject QuickPick builds workspace/editor entries, supports pickDir
   assert.equal(canonical(h.openTextDocuments[0].uri.fsPath), canonical(pickedFile));
   assert.deepEqual({ ...h.openTextDocuments[0].options }, { preview: false });
 
-  // 5. pickFile does NOT reopen when selected file is already active
+  // 6. pickFile does NOT reopen when selected file is already active
   h.vscode.window.activeTextEditor = { document: { uri: h.vscode.Uri.file(pickedFile) } };
   await h.app.openNonProject();
   assert.equal(h.openTextDocuments.length, 1);
 
-  // 6. Cancelled QuickPick does not load
+  // 7. Cancelled QuickPick does not load
   const countBeforeCancel = h.loadCalls.length;
   h.quickPick = async () => undefined;
   await h.app.openNonProject();
   assert.equal(h.loadCalls.length, countBeforeCancel);
 
-  // 7. Cancelled openDialog does not load
+  // 8. Cancelled openDialog does not load
   h.quickPick = async items => items.find(i => i.action === 'pickDir');
   h.openDialog = async () => undefined;
   await h.app.openNonProject();
@@ -505,7 +560,7 @@ test('non-project UI renders tree, status, info, chooseFileset, navigate empty m
   await h.app.info();
   const infoText = h.logs.join('\n');
   assert.match(infoText, /模式：非工程模式（源文件入口）/);
-  assert.match(infoText, new RegExp(`根目录：${subDir.replace(/\\/g, '\\\\')}`));
+  assert.match(infoText, new RegExp(`扫描范围：${subDir.replace(/\\/g, '\\\\')}`));
   assert.match(infoText, new RegExp(`入口文件：${entry.replace(/\\/g, '\\\\')}`));
   assert.match(infoText, /工作区 ip_rtl → 目录：\./);
 
@@ -535,10 +590,11 @@ test('non-project UI renders tree, status, info, chooseFileset, navigate empty m
   assert.equal(canonical(h.app.project.entryFile), canonical(entry));
 });
 
-test('non-project watchers reload on structural add/delete, ignore skipped dirs, and incrementally update member HDL edits', timeout, async t => {
-  const outsideInc = path.resolve('synthetic-nonproject', 'ext_inc');
-  const h = harness(t, { semantic: true, extraIncludeDirs: [outsideInc] });
-  const root = path.resolve('synthetic-nonproject', 'watch_proj');
+test('non-project watchers reload on structural add/delete, ignore skipped and excludeDirs, and incrementally update member HDL edits', timeout, async t => {
+  const ws = path.resolve('synthetic-nonproject', 'workspace');
+  const root = path.join(ws, 'watch_proj');
+  const outsideInc = path.join(ws, 'ext_inc');
+  const h = harness(t, { semantic: true, workspaceFolders: [ws], extraIncludeDirs: [outsideInc], excludeDirs: ['backup', 'sim/wave'] });
   const entryFile = path.join(root, 'top.v');
   const subFile = path.join(root, 'rtl', 'sub.v');
 
@@ -596,6 +652,8 @@ test('non-project watchers reload on structural add/delete, ignore skipped dirs,
     path.join(root, 'proj.runs', 'synth_1', 'gen.v'),
     path.join(root, 'demo_tcr.dir', 'tmp.vhd'),
     path.join(root, 'syntmp', 'out.v'),
+    path.join(root, 'backup', 'old.v'),
+    path.join(root, 'sim', 'wave', 'dump.v'),
     path.join(root, 'notes.txt'),
   ]) {
     rootWatcher.create.fire(h.vscode.Uri.file(ignored));
@@ -704,10 +762,57 @@ test('non-project end-to-end with real loadProject supports hierarchy and cross-
   assert.ok(refs.some(loc => canonical(loc.uri.fsPath) === canonical(subFile)));
   assert.ok(refs.some(loc => canonical(loc.uri.fsPath) === canonical(topFile)));
 
-  // Also test file-entry nonproject mode on top.v
+  // Also test file-entry nonproject mode on top.v (default scope = rtl/), then expand scope via setNonProjectScope to workspace root without creating .vscode
   await h.commands.get('fpgaWorkbench.openNonProject')(h.vscode.Uri.file(topFile));
   assert.equal(h.app.project.projectType, 'nonproject');
   assert.equal(h.app.project.nonProjectMode, 'file');
   assert.equal(canonical(h.app.project.entryFile), canonical(topFile));
   assert.equal(canonical(h.app.project.root), canonical(path.join(scratch, 'rtl')));
+  assert.equal(canonical(h.app.project.boundaryRoot), canonical(scratch));
+  assert.equal(h.app.members.has(canonical(simFile)), false, 'file entry defaults to current file directory only');
+  assert.equal(h.contexts.get('fpgaWorkbench.nonProject'), true);
+
+  // setNonProjectScope enumerates rtl -> scratch (never above scratch), expands to scratch, restores scope, and leaves no .vscode
+  h.quickPick = async items => {
+    const scopeItems = items.filter(i => i.action === 'scope');
+    assert.deepEqual(
+      Array.from(scopeItems, i => canonical(i.target)),
+      [canonical(path.join(scratch, 'rtl')), canonical(scratch)]
+    );
+    assert.ok(scopeItems[0].description.includes('当前范围'));
+    assert.ok(scopeItems[0].description.includes('当前文件目录'));
+    assert.ok(scopeItems[1].description.includes('打开的本目录（最大范围）'));
+    return scopeItems[1];
+  };
+  await h.commands.get('fpgaWorkbench.setNonProjectScope')();
+  assert.deepEqual(h.errors, []);
+  assert.equal(canonical(h.app.project.root), canonical(scratch));
+  assert.equal(canonical(h.app.project.entryFile), canonical(topFile));
+  assert.ok(h.app.members.has(canonical(simFile)), 'expanding scope to workspace root indexes sibling sim/ dir');
+  assert.equal(h.state.get('project').scopeRelativePath, '');
+
+  // Out-of-bounds pickSubdir in setNonProjectScope is rejected
+  const rootBeforeReject = h.app.project.root;
+  h.quickPick = async items => items.find(i => i.action === 'pickSubdir');
+  h.openDialog = async () => [h.vscode.Uri.file(path.dirname(scratch))];
+  await h.commands.get('fpgaWorkbench.setNonProjectScope')();
+  assert.equal(canonical(h.app.project.root), canonical(rootBeforeReject));
+
+  // restore() keeps expanded scopeRelativePath
+  const savedProject = h.state.get('project');
+  await h.app.closeProject();
+  assert.equal(h.contexts.get('fpgaWorkbench.nonProject'), false);
+  h.state.set('project', savedProject);
+  await h.app.restore();
+  assert.equal(canonical(h.app.project.root), canonical(scratch));
+  assert.equal(canonical(h.app.project.entryFile), canonical(topFile));
+
+  // Changing nonProject.excludeDirs config triggers scheduleRefresh()
+  h.events.configuration.fire({ affectsConfiguration: s => s === 'fpgaWorkbench.nonProject.excludeDirs' });
+  assert.notEqual(h.app.refreshTimer, undefined);
+  clearTimeout(h.app.refreshTimer);
+  h.app.refreshTimer = undefined;
+
+  // Verify no .vscode folder was ever created in the opened workspace directory
+  assert.equal(fs.existsSync(path.join(scratch, '.vscode')), false);
 });

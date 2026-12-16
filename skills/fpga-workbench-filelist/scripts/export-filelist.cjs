@@ -7095,8 +7095,19 @@ var require_xpr = __commonJS({
     }
     async function collectNonProjectFiles(rootDir, options = {}) {
       const resolvedRoot = path2.resolve(rootDir);
-      const maxDepth = Number.isInteger(options.maxDepth) && options.maxDepth >= 0 ? options.maxDepth : NON_PROJECT_MAX_DEPTH;
-      const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles >= 0 ? options.maxFiles : NON_PROJECT_MAX_FILES;
+      const maxDepth = Number.isInteger(options.maxDepth) && options.maxDepth >= 0 ? Math.min(options.maxDepth, 32) : NON_PROJECT_MAX_DEPTH;
+      const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles >= 1 ? Math.min(options.maxFiles, 5e4) : NON_PROJECT_MAX_FILES;
+      const excludeRules = array(options.excludeDirs).map((item) => String(item || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")).filter((rule) => rule && rule !== "." && rule !== "..").map((rule) => ({
+        isPath: rule.includes("/"),
+        value: process.platform === "win32" ? rule.toLowerCase() : rule
+      }));
+      const isExcluded = (entryName, fullPath) => {
+        if (!excludeRules.length) return false;
+        const nameKey = process.platform === "win32" ? entryName.toLowerCase() : entryName;
+        const rel = path2.relative(resolvedRoot, fullPath).replace(/\\/g, "/");
+        const relKey = process.platform === "win32" ? rel.toLowerCase() : rel;
+        return excludeRules.some((rule) => rule.isPath ? relKey === rule.value || relKey.startsWith(`${rule.value}/`) : nameKey === rule.value);
+      };
       const files = [];
       const includeHintDirs = [];
       let truncated = false;
@@ -7113,7 +7124,7 @@ var require_xpr = __commonJS({
           if (truncated) return;
           const fullPath = path2.join(currentDir, entry.name);
           if (entry.isDirectory()) {
-            if (NON_PROJECT_SKIP_DIRS.test(entry.name)) continue;
+            if (NON_PROJECT_SKIP_DIRS.test(entry.name) || isExcluded(entry.name, fullPath)) continue;
             if (/^(inc|include|includes|hdr|headers)$/i.test(entry.name)) {
               includeHintDirs.push(fullPath);
             }
@@ -7132,6 +7143,13 @@ var require_xpr = __commonJS({
       }
       await walk(resolvedRoot, 0);
       return { files, includeHintDirs: unique(includeHintDirs), truncated };
+    }
+    function isWithinDir(targetPath, baseDir) {
+      if (!targetPath || !baseDir) return false;
+      const resolvedTarget = path2.resolve(targetPath);
+      const resolvedBase = path2.resolve(baseDir);
+      const rel = path2.relative(resolvedBase, resolvedTarget);
+      return rel === "" || rel !== ".." && !rel.startsWith(`..${path2.sep}`) && !path2.isAbsolute(rel);
     }
     async function inferNonProjectTop(sourceFiles, entryFile) {
       if (!sourceFiles.length) return "";
@@ -7177,23 +7195,42 @@ var require_xpr = __commonJS({
     async function loadNonProject(targetPath, options = {}) {
       const resolvedTarget = path2.resolve(targetPath);
       const stat = await fs2.stat(resolvedTarget);
-      let root;
+      let defaultRoot;
       let entryFile = null;
       let nonProjectMode;
       if (stat.isDirectory()) {
-        root = resolvedTarget;
+        defaultRoot = resolvedTarget;
         nonProjectMode = "directory";
       } else if (stat.isFile() && HDL_EXTENSIONS.has(path2.extname(resolvedTarget).toLowerCase())) {
-        root = path2.dirname(resolvedTarget);
+        defaultRoot = path2.dirname(resolvedTarget);
         entryFile = resolvedTarget;
         nonProjectMode = "file";
       } else {
         throw new Error(`\u975E\u5DE5\u7A0B\u6A21\u5F0F\u4EC5\u652F\u6301\u6E90\u7801\u76EE\u5F55\u6216 HDL \u6E90\u6587\u4EF6\uFF08.v/.sv/.vh/.svh/.vhd/.vhdl\uFF09\uFF1A${resolvedTarget}`);
       }
-      const collected = await collectNonProjectFiles(root, options);
+      const boundaries = unique([
+        ...array(options.boundaryRoots),
+        ...options.boundaryRoot ? [options.boundaryRoot] : []
+      ].filter((v) => typeof v === "string" && v.trim()).map((v) => path2.resolve(v)));
+      const matchedBoundaries = boundaries.filter((b) => isWithinDir(resolvedTarget, b)).sort((a, b) => b.length - a.length);
+      if (boundaries.length && !matchedBoundaries.length) {
+        throw new Error(`\u975E\u5DE5\u7A0B\u6A21\u5F0F\u76EE\u6807\u8D85\u51FA\u5F53\u524D\u6253\u5F00\u76EE\u5F55\u8303\u56F4\uFF1A${resolvedTarget}\uFF08\u6700\u5927\u8303\u56F4\uFF1A${boundaries.join("\u3001")}\uFF09`);
+      }
+      const boundary = matchedBoundaries[0];
+      const root = options.scopeRoot ? path2.resolve(options.scopeRoot) : defaultRoot;
+      if (boundary && !isWithinDir(root, boundary)) {
+        throw new Error(`\u975E\u5DE5\u7A0B\u6A21\u5F0F\u626B\u63CF\u8303\u56F4\u4E0D\u80FD\u8D85\u51FA\u6253\u5F00\u7684\u672C\u76EE\u5F55\uFF1A${root}\uFF08\u6700\u5927\u8303\u56F4\uFF1A${boundary}\uFF09`);
+      }
+      if (entryFile && !isWithinDir(entryFile, root)) {
+        throw new Error(`\u975E\u5DE5\u7A0B\u6A21\u5F0F\u626B\u63CF\u8303\u56F4\u5FC5\u987B\u5305\u542B\u5165\u53E3\u6587\u4EF6\uFF1A${entryFile}`);
+      }
+      const boundaryRoot = boundary || root;
+      const maxDepth = Number.isInteger(options.maxDepth) && options.maxDepth >= 0 ? Math.min(options.maxDepth, 32) : NON_PROJECT_MAX_DEPTH;
+      const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles >= 1 ? Math.min(options.maxFiles, 5e4) : NON_PROJECT_MAX_FILES;
+      const excludeDirs = array(options.excludeDirs).filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim());
+      const collected = await collectNonProjectFiles(root, { maxDepth, maxFiles, excludeDirs });
       const warnings = [];
       if (collected.truncated) {
-        const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles >= 0 ? options.maxFiles : NON_PROJECT_MAX_FILES;
         warnings.push(`\u6E90\u7801\u76EE\u5F55\u6587\u4EF6\u6570\u8D85\u8FC7\u4E0A\u9650\uFF08${maxFiles}\uFF09\uFF0C\u5DF2\u622A\u65AD\u90E8\u5206\u6587\u4EF6\u3002`);
       }
       const collectedFiles = [...collected.files];
@@ -7241,7 +7278,12 @@ var require_xpr = __commonJS({
       for (const dir of array(options.includeDirs)) {
         if (!dir || !String(dir).trim()) continue;
         try {
-          includeDirs.push(resolveXprPath(String(dir).trim(), refPath));
+          const resolvedDir = resolveXprPath(String(dir).trim(), refPath);
+          if (boundary && !isWithinDir(resolvedDir, boundary)) {
+            warnings.push(`\u975E\u5DE5\u7A0B\u6A21\u5F0F\u5DF2\u5FFD\u7565\u8D85\u51FA\u5F53\u524D\u6253\u5F00\u76EE\u5F55\u7684 include \u8DEF\u5F84\uFF1A${resolvedDir}\uFF08\u6700\u5927\u8303\u56F4\uFF1A${boundary}\uFF09`);
+            continue;
+          }
+          includeDirs.push(resolvedDir);
         } catch (error) {
           warnings.push(error.message);
         }
@@ -7263,11 +7305,14 @@ var require_xpr = __commonJS({
       return {
         path: resolvedTarget,
         root,
+        boundaryRoot,
+        scopeRoot: root,
         name: path2.basename(root) || root,
         part: "",
         vivadoVersion: "",
         projectType: "nonproject",
         nonProjectMode,
+        nonProjectConfig: { maxDepth, maxFiles, excludeDirs },
         entryFile,
         top,
         filesets,
@@ -7578,7 +7623,7 @@ var require_xpr = __commonJS({
       return `${lines.join("\n")}
 `;
     }
-    module2.exports = { loadProject: loadProject2, loadNonProject, collectNonProjectFiles, resolveXprPath, resolveLiberoPath, filelist: filelist2, parseLpf, parsePdc, parsePrjx };
+    module2.exports = { loadProject: loadProject2, loadNonProject, collectNonProjectFiles, isWithinDir, resolveXprPath, resolveLiberoPath, filelist: filelist2, parseLpf, parsePdc, parsePrjx };
   }
 });
 
