@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop, feature]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Run tests
+        run: npm test
+
+      - name: Check committed Filelist CLI matches build output
+        run: git diff --exit-code skills/fpga-workbench-filelist/scripts/export-filelist.cjs
+
+      - name: Check VSIX manifest completeness
+        shell: bash
+        run: |
+          node <<'EOF'
+          'use strict';
+          const fs = require('node:fs');
+          const { execSync } = require('node:child_process');
+          const pkg = require('./package.json');
+          const norm = (p) => String(p).replace(/\\/g, '/').replace(/^\.\//, '');
+          const raw = execSync('npx vsce ls --no-dependencies', { encoding: 'utf8' });
+          const packaged = new Set(
+            raw.split(/\r?\n/).map((line) => norm(line.trim())).filter(Boolean)
+          );
+          const required = [
+            ['main', pkg.main],
+            ['icon', pkg.icon],
+            ...(pkg.contributes?.languages || [])
+              .filter((lang) => lang.configuration)
+              .map((lang) => [`languages[${lang.id}].configuration`, lang.configuration]),
+            ...(pkg.contributes?.grammars || [])
+              .filter((grammar) => grammar.path)
+              .map((grammar) => [`grammars[${grammar.language}].path`, grammar.path]),
+          ];
+          const missing = [];
+          for (const [label, target] of required) {
+            const rel = norm(target);
+            if (!fs.existsSync(rel)) {
+              missing.push(`${label} missing on disk: ${rel}`);
+            } else if (!packaged.has(rel)) {
+              missing.push(`${label} missing from VSIX package list: ${rel}`);
+            }
+          }
+          if (missing.length > 0) {
+            console.error('VSIX manifest completeness check failed:\n' + missing.map((m) => `  - ${m}`).join('\n'));
+            process.exit(1);
+          }
+          console.log(`VSIX manifest completeness check passed (${required.length} entries).`);
+          EOF
+
+      - name: Validate package icon
+        run: node -e "const p=require('./package.json'); require('./scripts/package-assets').validatePackageIcon('.', p.icon);"
+
+      - name: Desensitization check
+        shell: bash
+        run: |
+          PATTERN='zjxw|top_sino|stn6200|1758|a3pe300l|design_firmware|中盛|faceplate|cg422|logic_cpld|fpga_v2'
+          if git grep -nE "$PATTERN" -- src test docs skills syntaxes README.md CHANGELOG.md package.json .github ':(exclude).github/workflows/ci.yml'; then
+            echo "Desensitization check failed: matched tracked files above."
+            exit 1
+          else
+            rc=$?
+            if [ "$rc" -ne 1 ]; then
+              exit "$rc"
+            fi
+          fi
+          if [ -d dist ]; then
+            if grep -rnE "$PATTERN" dist; then
+              echo "Desensitization check failed: matched dist output above."
+              exit 1
+            else
+              rc=$?
+              if [ "$rc" -ne 1 ]; then
+                exit "$rc"
+              fi
+            fi
+          fi
+          echo "Desensitization check passed."

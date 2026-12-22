@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { XMLParser, XMLValidator } = require('fast-xml-parser');
 const { readSource } = require('./encoding');
-const { HdlIndex } = require('./indexer');
+const { inferTopFromSources, inferNonProjectTop } = require('./top-scanner');
 
 const HDL_EXTENSIONS = new Set(['.v', '.sv', '.vh', '.svh', '.vhd', '.vhdl']);
 const CONSTRAINT_EXTENSIONS = new Set(['.xdc', '.sdc', '.lpf', '.pdc', '.fdc', '.ndc', '.prf']);
@@ -304,58 +304,6 @@ async function candidateLatticeIpFiles(ipPath) {
   return { stubs: unique(stubs), netlist: netlists[0], netlists };
 }
 
-async function inferTopFromSources(sourceFiles, lpf, preferredName) {
-  if (!sourceFiles.length) return '';
-  const index = new HdlIndex();
-  const entries = [];
-  for (const file of sourceFiles) {
-    try {
-      const text = await readSource(file, 'auto');
-      entries.push([file, text]);
-    } catch (_) {}
-  }
-  if (!entries.length) return '';
-  index.updateBatch(entries);
-
-  const mods = index.modules();
-  if (!mods.length) return '';
-
-  const calledExact = new Set();
-  const allCalledLower = new Set();
-  const calledLowerFromVhdl = new Set();
-  for (const mod of mods) {
-    for (const inst of mod.instances.flatMap(i => [i, ...(i.variants || [])])) {
-      if (!inst?.type) continue;
-      calledExact.add(inst.type);
-      allCalledLower.add(inst.type.toLowerCase());
-      if (mod.vhdl) calledLowerFromVhdl.add(inst.type.toLowerCase());
-    }
-  }
-  const isCalled = mod => mod.vhdl
-    ? allCalledLower.has(mod.name.toLowerCase())
-    : (calledExact.has(mod.name) || calledLowerFromVhdl.has(mod.name.toLowerCase()));
-
-  const roots = mods.filter(m => !isCalled(m));
-  const candidates = roots.length ? roots : mods;
-  if (lpf?.ports?.length) {
-    let best = null;
-    let bestScore = 0;
-    for (const mod of candidates) {
-      const declared = new Set(mod.symbols.filter(s => s.scopeId === 0 && s.kind === 'port').map(s => s.name));
-      const declaredLower = mod.vhdl ? new Set([...declared].map(p => p.toLowerCase())) : null;
-      const score = lpf.ports.filter(p => mod.vhdl ? declaredLower.has(p.toLowerCase()) : declared.has(p)).length;
-      if (score > bestScore) { bestScore = score; best = mod; }
-    }
-    if (best && bestScore > 0) return best.name;
-  }
-  if (preferredName) {
-    const exact = candidates.find(m => m.name.toLowerCase() === preferredName.toLowerCase())
-      || mods.find(m => m.name.toLowerCase() === preferredName.toLowerCase());
-    if (exact) return exact.name;
-  }
-  return candidates[0].name;
-}
-
 async function findCompanionLdf(lpfPath) {
   const dir = path.dirname(lpfPath);
   const stem = path.basename(lpfPath, path.extname(lpfPath));
@@ -636,7 +584,10 @@ async function loadBaliProject(ldfPath, xml, root, options = {}) {
     warnings.push('Lattice IP 仅索引工程已列出的源码及精确匹配的现有 IP 模块；未启动 Diamond 展开或生成输出。');
   }
   const projectName = String(root.title || path.basename(projectPath, path.extname(projectPath)));
-  const top = main.top || await inferTopFromSources(sourceFiles, activeLpf, projectName);
+  const topInference = !main.top && options.deferTopInference
+    ? { kind: 'sources', lpf: activeLpf, preferredName: projectName }
+    : undefined;
+  const top = main.top || (topInference ? '' : await inferTopFromSources(sourceFiles, activeLpf, projectName));
   const version = String(root.version || '');
   return {
     path: projectPath,
@@ -650,6 +601,7 @@ async function loadBaliProject(ldfPath, xml, root, options = {}) {
     lpfPath: activeLpfPath,
     lpf: activeLpf,
     top,
+    ...(topInference ? { topInference } : {}),
     filesets: sets.map(({ name, type, top: setTop }) => ({ name, type, top: setTop || top, srcSets: [] })),
     selectedFilesets: [...selected],
     files,
@@ -743,7 +695,10 @@ async function loadStandaloneLpfProject(lpfPath, parsedLpf, options = {}) {
   addValues(array(options.includeDirs), includeDirs, true);
   addValues(array(options.defines), defines, false);
   for (const file of sourceFiles.filter(file => /\.(vh|svh)$/i.test(file))) includeDirs.push(path.dirname(file));
-  const top = await inferTopFromSources(sourceFiles, parsedLpf, projectName);
+  const topInference = options.deferTopInference
+    ? { kind: 'sources', lpf: parsedLpf, preferredName: projectName }
+    : undefined;
+  const top = topInference ? '' : await inferTopFromSources(sourceFiles, parsedLpf, projectName);
   return {
     path: lpfPath,
     root: projectRoot,
@@ -756,6 +711,7 @@ async function loadStandaloneLpfProject(lpfPath, parsedLpf, options = {}) {
     lpfPath,
     lpf: parsedLpf,
     top,
+    ...(topInference ? { topInference } : {}),
     filesets: [{ name: filesetName, type: 'DesignSrcs', top, srcSets: [] }],
     selectedFilesets: [filesetName],
     files,
@@ -953,7 +909,10 @@ async function loadFilelistProject(filelistPath, options = {}) {
   for (const dir of array(options.includeDirs)) addInclude(String(dir));
   for (const def of array(options.defines)) if (def && String(def).trim()) defines.push(String(def).trim());
   for (const file of sourceFiles.filter(file => /\.(vh|svh)$/i.test(file))) includeDirs.push(path.dirname(file));
-  const top = explicitTop || commentTop || await inferTopFromSources(sourceFiles, null, projectName);
+  const topInference = !(explicitTop || commentTop) && options.deferTopInference
+    ? { kind: 'sources', lpf: null, preferredName: projectName }
+    : undefined;
+  const top = explicitTop || commentTop || (topInference ? '' : await inferTopFromSources(sourceFiles, null, projectName));
   return {
     path: filelistPath,
     root: projectRoot,
@@ -962,6 +921,7 @@ async function loadFilelistProject(filelistPath, options = {}) {
     vivadoVersion: '',
     projectType: 'filelist',
     top,
+    ...(topInference ? { topInference } : {}),
     filesets: [{ name: filesetName, type: 'DesignSrcs', top, srcSets: [] }],
     selectedFilesets: [filesetName],
     files,
@@ -1548,11 +1508,15 @@ async function loadLiberoProject(prjxPath, options = {}) {
     .join(' ')
     .replace(/\s+-/g, '-');
 
-  const top = activeRootTop || synOpts.top || await inferTopFromSources(
+  const liberoLpf = activePdc?.ports?.length ? { ports: activePdc.ports } : null;
+  const topInference = !(activeRootTop || synOpts.top) && options.deferTopInference
+    ? { kind: 'sources', lpf: liberoLpf, preferredName: projectName }
+    : undefined;
+  const top = activeRootTop || synOpts.top || (topInference ? '' : await inferTopFromSources(
     sourceFiles,
-    activePdc?.ports?.length ? { ports: activePdc.ports } : null,
+    liberoLpf,
     projectName
-  );
+  ));
 
   return {
     path: prjxPath,
@@ -1566,6 +1530,7 @@ async function loadLiberoProject(prjxPath, options = {}) {
     pdcPath: activePdcPath,
     pdc: activePdc,
     top,
+    ...(topInference ? { topInference } : {}),
     filesets: sets.map(({ name, type, top: setTop }) => ({ name, type, top: setTop || top, srcSets: [] })),
     selectedFilesets: [...selected],
     files,
@@ -1646,49 +1611,6 @@ function isWithinDir(targetPath, baseDir) {
   const resolvedBase = path.resolve(baseDir);
   const rel = path.relative(resolvedBase, resolvedTarget);
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
-}
-
-async function inferNonProjectTop(sourceFiles, entryFile) {
-  if (!sourceFiles.length) return '';
-  const entries = [];
-  for (let i = 0; i < sourceFiles.length; i += 16) {
-    const chunk = sourceFiles.slice(i, i + 16);
-    const results = await Promise.all(chunk.map(async file => {
-      try { return [file, await readSource(file, 'auto')]; }
-      catch (_) { return null; }
-    }));
-    for (const item of results) if (item) entries.push(item);
-  }
-  if (!entries.length) return '';
-  const index = new HdlIndex();
-  index.updateBatch(entries);
-  const mods = index.modules();
-  if (!mods.length) return '';
-
-  const calledExact = new Set();
-  const allCalledLower = new Set();
-  const calledLowerFromVhdl = new Set();
-  for (const mod of mods) {
-    for (const inst of mod.instances.flatMap(i => [i, ...(i.variants || [])])) {
-      if (!inst?.type) continue;
-      calledExact.add(inst.type);
-      allCalledLower.add(inst.type.toLowerCase());
-      if (mod.vhdl) calledLowerFromVhdl.add(inst.type.toLowerCase());
-    }
-  }
-  const isCalled = mod => mod.vhdl
-    ? allCalledLower.has(mod.name.toLowerCase())
-    : (calledExact.has(mod.name) || calledLowerFromVhdl.has(mod.name.toLowerCase()));
-
-  const roots = mods.filter(m => !isCalled(m));
-  if (roots.length === 1) return roots[0].name;
-  if (roots.length > 1) return '';
-  if (entryFile) {
-    const entryKey = key(entryFile);
-    const entryMod = mods.find(m => m.path && key(m.path) === entryKey);
-    if (entryMod) return entryMod.name;
-  }
-  return mods[0]?.name || '';
 }
 
 async function loadNonProject(targetPath, options = {}) {
@@ -1797,7 +1719,10 @@ async function loadNonProject(targetPath, options = {}) {
     if (def && String(def).trim()) defines.push(String(def).trim());
   }
 
-  const top = await inferNonProjectTop(sourceFiles, entryFile);
+  const topInference = options.deferTopInference
+    ? { kind: 'nonproject', entryFile }
+    : undefined;
+  const top = topInference ? '' : await inferNonProjectTop(sourceFiles, entryFile);
 
   const filesets = [];
   if (designFiles.length) filesets.push({ name: '设计源码', type: 'DesignSrcs', top, srcSets: [] });
@@ -1822,6 +1747,7 @@ async function loadNonProject(targetPath, options = {}) {
     nonProjectConfig: { maxDepth, maxFiles, excludeDirs },
     entryFile,
     top,
+    ...(topInference ? { topInference } : {}),
     filesets,
     selectedFilesets: filesets.map(set => set.name),
     files,

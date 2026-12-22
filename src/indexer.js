@@ -4,6 +4,7 @@ const path = require('node:path');
 const { parseVhdlFile, vhdlConnectionExpression, matchingBinding, symbolKey: vhdlSymbolKey } = require('./vhdl-indexer');
 const { tokenize, matchingPairs, split, statementEnd } = require('./verilog-tokens');
 const { extractModuleTemplates, formatInstantiation } = require('./instantiation');
+const { selectTopFromModules } = require('./top-scanner');
 
 function isVhdlPath(filePath) {
   return /\.(?:vhd|vhdl)$/i.test(filePath);
@@ -559,6 +560,9 @@ class HdlIndex {
   modules({ declarationsOnly = false } = {}) {
     const modules = declarationsOnly ? this._modules.filter(mod => !mod.isStandaloneArch) : this._modules;
     return modules.map(mod => this._publicModule(mod));
+  }
+  inferTop(spec) {
+    return spec ? selectTopFromModules(this.modules(), spec) : '';
   }
   // Slang omits unresolved mixed-language instances. Supplement only the
   // immediate source block it reported, excluding any unconfirmed inner branch.

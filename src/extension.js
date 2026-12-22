@@ -29,6 +29,15 @@ const isVhdl = p => /\.vhdl?$/i.test(p || '');
 const isVhdlMod = m => Boolean(m && (m.vhdl || isVhdl(m.path)));
 const sameModName = (a, b, vhdl) => vhdl ? String(a || '').toLowerCase() === String(b || '').toLowerCase() : a === b;
 const selector = [{scheme:'file',pattern:'**/*.{v,sv,vh,svh,vhd,vhdl}'}];
+const HDL_WATCH_EXTS = ['v','sv','vh','svh','vhd','vhdl'];
+const NON_PROJECT_WATCH_EXTS = ['v','sv','vh','svh','vhd','vhdl','xdc','sdc','lpf','pdc','fdc','ndc','prf'];
+function watchGlob(extSet, hasExtensionless, recursive) {
+  if (hasExtensionless) return recursive ? '**/*' : '*';
+  const exts = [...new Set([...extSet].map(ext => String(ext || '').replace(/^\./, '').toLowerCase()).filter(Boolean))].sort();
+  if (!exts.length) return recursive ? '**/*' : '*';
+  const prefix = recursive ? '**/' : '';
+  return exts.length === 1 ? `${prefix}*.${exts[0]}` : `${prefix}*.{${exts.join(',')}}`;
+}
 let active;
 
 function templatePath(document) {
@@ -53,6 +62,7 @@ class Workbench {
     this.index = new HdlIndex();
     this.backend = new SlangBackend();
     this.texts = new Map();
+    this.lineStartsCache = new Map();
     this.dirtyDocs = new Map();
     this.members = new Set();
     this.symbolRegistration = undefined;
@@ -428,7 +438,8 @@ class Workbench {
           scopeRoot:this.nonProjectScope,
           maxDepth:cfg.get('nonProject.maxDepth'),
           maxFiles:cfg.get('nonProject.maxFiles'),
-          excludeDirs:cfg.get('nonProject.excludeDirs')
+          excludeDirs:cfg.get('nonProject.excludeDirs'),
+          deferTopInference:true
         });
         if(!current()) return false;
         const encoding = cfg.get('sourceEncoding','auto');
@@ -462,6 +473,14 @@ class Workbench {
         }
         const index = new HdlIndex();
         index.updateBatch(batchEntries);
+        if(!project.top && project.topInference && typeof index.inferTop === 'function') {
+          const inferred = index.inferTop(project.topInference);
+          if(inferred) {
+            project.top = inferred;
+            const primary = project.filesets?.find(s => /^(designsrcs|design)$/i.test(s.type) && !s.top);
+            if(primary) primary.top = inferred;
+          }
+        }
         this.project = project; this.index = index; this.texts = texts;
         this.nonProjectScope = project.projectType === 'nonproject' ? project.root : undefined;
         this.dirtyDocs.clear();
@@ -517,7 +536,7 @@ class Workbench {
     this.disposeDocumentSymbols();
     this.project = undefined;this.loadTarget = undefined;
     ++this.sourceRevision;
-    this.index = new HdlIndex();this.texts.clear();this.dirtyDocs.clear();this.members.clear();
+    this.index = new HdlIndex();this.texts.clear();this.lineStartsCache.clear();this.dirtyDocs.clear();this.members.clear();
     this.hierRoots = undefined;this.selectedHierNode = undefined;this.lastRevealedId = undefined;
     this.status.text = '$(circuit-board) FPGA: 选择工程';this.status.tooltip = undefined;
     this.fileView.description = undefined;this.hierView.description = undefined;
@@ -591,14 +610,38 @@ class Workbench {
       if(root && !rel.startsWith('..') && !path.isAbsolute(rel)) insideRoot.push(rel);
       else outsideRoot.push(dir);
     }
+    const insideExts = new Set(HDL_WATCH_EXTS);
+    let insideExtensionless = false;
+    const outsideExts = new Map();
+    const outsideExtensionless = new Set();
+    if(!isNonProject) {
+      for(const p of paths) {
+        const ext = path.extname(p).slice(1).toLowerCase();
+        if(root && withinDir(p,root)) {
+          if(!ext) insideExtensionless = true;
+          else insideExts.add(ext);
+        } else {
+          const dirKey = key(path.dirname(p));
+          if(!ext) outsideExtensionless.add(dirKey);
+          else {
+            let set = outsideExts.get(dirKey);
+            if(!set) { set = new Set(HDL_WATCH_EXTS); outsideExts.set(dirKey,set); }
+            set.add(ext);
+          }
+        }
+      }
+    }
     const patterns = [];
     if(isNonProject) {
-      if(root) patterns.push(new vscode.RelativePattern(root,'**/*'));
+      if(root) patterns.push(new vscode.RelativePattern(root,watchGlob(NON_PROJECT_WATCH_EXTS,false,true)));
     } else if(insideRoot.length) {
       const recursive = insideRoot.some(rel=>rel !== '' && rel !== '.');
-      patterns.push(new vscode.RelativePattern(root,recursive ? '**/*' : '*'));
+      patterns.push(new vscode.RelativePattern(root,watchGlob(insideExts,insideExtensionless,recursive)));
     }
-    for(const dir of outsideRoot) patterns.push(new vscode.RelativePattern(dir,'*'));
+    for(const dir of outsideRoot) {
+      const dirKey = key(dir);
+      patterns.push(new vscode.RelativePattern(dir,watchGlob(outsideExts.get(dirKey) || HDL_WATCH_EXTS,outsideExtensionless.has(dirKey),false)));
+    }
     const skipDir = /^(?:\..*|node_modules|__pycache__|xsim\.dir|.*_tcr\.dir|.*\.runs|.*\.cache|.*\.hw|.*\.ip_user_files|syntmp|synwork|synlog)$/i;
     const excludeRules = (this.config().get('nonProject.excludeDirs', []) || [])
       .map(item => String(item || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))
@@ -643,7 +686,7 @@ class Workbench {
           void readSource(uri.fsPath,this.config().get('sourceEncoding','auto')).then(text => {
             if(!this.isCurrent(revision) || !this.members.has(fileKey)) return;
             this.index.update(uri.fsPath,text);
-            this.texts.set(fileKey,text);
+            this.setText(fileKey,text);
             this.scheduleTreeRefresh();
           }).catch(()=>{if(this.isCurrent(revision))this.scheduleRefresh();});
         }
@@ -677,7 +720,7 @@ class Workbench {
       if(!this.members.has(docKey)) continue;
       const text = doc.getText();
       entries.push([doc.uri.fsPath,text]);
-      this.texts.set(docKey,text);
+      this.setText(docKey,text);
     }
     this.dirtyDocs.clear();
     if(entries.length === 1) this.index.update(entries[0][0],entries[0][1]);
@@ -693,8 +736,8 @@ class Workbench {
     if(doc.uri.scheme !== 'file' || !this.members.has(key(doc.uri.fsPath))) return;
     this.dirtyDocs.delete(key(doc.uri.fsPath));
     const revision=this.revision;
-    try {const text=await readSource(doc.uri.fsPath,this.config().get('sourceEncoding','auto'));if(!this.isCurrent(revision))return;if(this.texts.get(key(doc.uri.fsPath))!==text)++this.sourceRevision;this.index.update(doc.uri.fsPath,text);this.texts.set(key(doc.uri.fsPath),text);this.fireTreeChange();}
-    catch {if(!this.isCurrent(revision))return;++this.sourceRevision;this.index.remove(doc.uri.fsPath);this.texts.delete(key(doc.uri.fsPath));this.fireTreeChange();}
+    try {const text=await readSource(doc.uri.fsPath,this.config().get('sourceEncoding','auto'));if(!this.isCurrent(revision))return;if(this.texts.get(key(doc.uri.fsPath))!==text)++this.sourceRevision;this.index.update(doc.uri.fsPath,text);this.setText(key(doc.uri.fsPath),text);this.fireTreeChange();}
+    catch {if(!this.isCurrent(revision))return;++this.sourceRevision;this.index.remove(doc.uri.fsPath);this.deleteText(key(doc.uri.fsPath));this.fireTreeChange();}
   }
   fileChildren(node) {
     if(!this.project) return [];
@@ -1055,11 +1098,46 @@ class Workbench {
     }
     return matched;
   }
-  position(text,offset) {const before=text.slice(0,offset);const line=before.split('\n').length-1;return new vscode.Position(line,offset-(before.lastIndexOf('\n')+1));}
+  setText(fileKey, text) {
+    const prev = this.texts.get(fileKey);
+    if (prev !== undefined && prev !== text) this.lineStartsCache.delete(prev);
+    this.texts.set(fileKey, text);
+  }
+  deleteText(fileKey) {
+    const prev = this.texts.get(fileKey);
+    if (prev !== undefined) this.lineStartsCache.delete(prev);
+    this.texts.delete(fileKey);
+  }
+  lineStarts(text) {
+    let starts = this.lineStartsCache.get(text);
+    if (starts) {
+      this.lineStartsCache.delete(text);
+      this.lineStartsCache.set(text, starts);
+      return starts;
+    }
+    starts = [0];
+    for (let idx = text.indexOf('\n'); idx >= 0; idx = text.indexOf('\n', idx + 1)) starts.push(idx + 1);
+    const cap = Math.max(256, this.texts.size + 64);
+    while (this.lineStartsCache.size >= cap) this.lineStartsCache.delete(this.lineStartsCache.keys().next().value);
+    this.lineStartsCache.set(text, starts);
+    return starts;
+  }
+  position(text,offset) {
+    const starts = this.lineStarts(text);
+    const clamped = Math.max(0, Math.min(text.length, offset));
+    let lo = 0, hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi + 1) / 2);
+      if (starts[mid] <= clamped) lo = mid;
+      else hi = mid - 1;
+    }
+    return new vscode.Position(lo, clamped - starts[lo]);
+  }
   offset(text,position) {
-    let offset=0;
-    for(let line=0;line<position.line;line++) {const end=text.indexOf('\n',offset);if(end<0)return text.length;offset=end+1;}
-    return Math.min(text.length,offset+position.character);
+    if (position.line <= 0) return Math.min(text.length, Math.max(0, position.character));
+    const starts = this.lineStarts(text);
+    if (position.line >= starts.length) return text.length;
+    return Math.min(text.length, starts[position.line] + position.character);
   }
   updateEditorContext() {
     const doc=vscode.window.activeTextEditor?.document;
@@ -1484,6 +1562,7 @@ class Workbench {
     this.lintView?.dispose();
     this.clearTimers();this.clearWatchers();
     this.dirtyDocs.clear();
+    this.lineStartsCache.clear();
     this.disposeDocumentSymbols();
     return this.enqueue(async()=>{await Promise.all([this.backend.stop(),lintingStopped]);});
   }

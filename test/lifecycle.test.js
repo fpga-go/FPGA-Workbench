@@ -1470,3 +1470,155 @@ test('selecting an instantiated module in editor reveals and highlights the corr
   assert.equal(getParent(getParent(h.reveals[0].item)).hierPath, 'A_top.gen_blk');
   assert.equal(getParent(getParent(getParent(h.reveals[0].item))).hierPath, 'A_top');
 });
+
+test('position and offset match reference semantics with cached lineStarts cleared on closeProject', timeout, async t => {
+  const h = harness(t);
+  const legacyPosition = (text, off) => {
+    const before = text.slice(0, off);
+    const line = before.split('\n').length - 1;
+    return { line, character: off - (before.lastIndexOf('\n') + 1) };
+  };
+  const legacyOffset = (text, pos) => {
+    let off = 0;
+    for (let line = 0; line < pos.line; line++) {
+      const end = text.indexOf('\n', off);
+      if (end < 0) return text.length;
+      off = end + 1;
+    }
+    return Math.min(text.length, off + pos.character);
+  };
+
+  const samples = [
+    '',
+    'single line',
+    'a\nb\nc',
+    'a\r\nb\r\nc\r\n',
+    'trailing\n',
+    '\n\n\n',
+  ];
+  for (const text of samples) {
+    for (let off = 0; off <= text.length; off++) {
+      const pos = h.app.position(text, off);
+      const ref = legacyPosition(text, off);
+      assert.deepEqual({ line: pos.line, character: pos.character }, ref, `position mismatch for ${JSON.stringify(text)} @ ${off}`);
+      assert.equal(h.app.offset(text, pos), legacyOffset(text, ref), `offset round-trip mismatch for ${JSON.stringify(text)} @ ${off}`);
+    }
+    // Clamping checks
+    assert.deepEqual({ line: h.app.position(text, -5).line, character: h.app.position(text, -5).character }, { line: 0, character: 0 });
+    const eof = h.app.position(text, text.length + 50);
+    assert.deepEqual({ line: eof.line, character: eof.character }, legacyPosition(text, text.length));
+    // Out-of-range line and character
+    assert.equal(h.app.offset(text, { line: 99, character: 5 }), text.length);
+    assert.equal(h.app.offset(text, { line: 0, character: text.length + 20 }), text.length);
+    assert.equal(h.app.offset(text, { line: -2, character: 3 }), Math.min(text.length, 3));
+    assert.equal(h.app.offset(text, { line: 0, character: -1 }), 0);
+  }
+
+  // 10,000-line file parity and cache reuse
+  const lines = Array.from({ length: 10000 }, (_, i) => `wire sig_${i} = 1'b${i & 1};`);
+  const big = lines.join('\n') + '\n';
+  h.app.lineStartsCache.clear();
+  const sampleOffsets = [0, 10, big.indexOf('sig_5000'), big.indexOf('sig_9999'), big.length - 1, big.length];
+  for (const off of sampleOffsets) {
+    const pos = h.app.position(big, off);
+    assert.deepEqual({ line: pos.line, character: pos.character }, legacyPosition(big, off));
+    assert.equal(h.app.offset(big, pos), off);
+  }
+  const cachedRef = h.app.lineStartsCache.get(big);
+  assert.ok(Array.isArray(cachedRef) && cachedRef.length === 10001);
+  assert.equal(h.app.lineStarts(big), cachedRef, 'repeated lookup reuses cached lineStarts array');
+  assert.equal(h.app.offset(big, { line: 10001, character: 0 }), big.length);
+  assert.equal(h.app.offset(big, { line: 10000, character: 0 }), big.length);
+
+  await h.app.closeProject();
+  assert.equal(h.app.lineStartsCache.size, 0, 'closeProject clears lineStartsCache');
+});
+
+test('project-mode watchers narrow globs by extension and fall back to wildcard for extensionless entries', timeout, async t => {
+  const h = harness(t);
+  const root = path.resolve('synthetic-lifecycle', 'globproj');
+  const extDir = path.resolve('synthetic-lifecycle', 'extlib');
+  const xpr = path.join(root, 'globproj.xpr');
+  const topV = path.join(root, 'rtl', 'top.v');
+  const consXdc = path.join(root, 'constr', 'pins.xdc');
+  const extPkg = path.join(extDir, 'pkg.svh');
+  const extCustom = path.join(extDir, 'defs.inc');
+
+  // Case 1: narrowed extensions inside root (recursive) and outside root (non-recursive)
+  h.load = async () => ({
+    path: xpr, root, name: 'globproj', top: 'top', warnings: [],
+    sourceFiles: [topV, extPkg], includeDirs: [extDir], defines: [],
+    filesets: [{ name: 'sources_1', type: 'DesignSrcs' }],
+    files: [
+      { path: topV, fileset: 'sources_1', exists: true, enabled: true },
+      { path: consXdc, fileset: 'constrs_1', exists: true, enabled: true },
+      { path: extPkg, fileset: 'sources_1', exists: true, enabled: true },
+      { path: extCustom, fileset: 'sources_1', exists: true, enabled: true },
+    ],
+  });
+  await h.app.selectProject(xpr);
+  let watchers = h.liveWatchers();
+  assert.equal(watchers.length, 2);
+  assert.equal(canonical(watchers[0].pattern.base), canonical(root));
+  assert.equal(watchers[0].pattern.pattern, '**/*.{sv,svh,v,vh,vhd,vhdl,xdc,xpr}');
+  assert.equal(canonical(watchers[1].pattern.base), canonical(extDir));
+  assert.equal(watchers[1].pattern.pattern, '*.{inc,sv,svh,v,vh,vhd,vhdl}');
+
+  // Case 2: extensionless filelist inside root and outside root fall back to '**/*' and '*'
+  const extlessIn = path.join(root, 'filelist');
+  const extlessOut = path.join(extDir, 'MANIFEST');
+  h.load = async () => ({
+    path: xpr, root, name: 'globproj', top: 'top', warnings: [],
+    sourceFiles: [topV], includeDirs: [extDir], defines: [],
+    filesets: [{ name: 'sources_1', type: 'DesignSrcs' }],
+    files: [
+      { path: topV, fileset: 'sources_1', exists: true, enabled: true },
+      { path: extlessIn, fileset: 'sources_1', exists: true, enabled: true },
+      { path: extlessOut, fileset: 'sources_1', exists: true, enabled: true },
+    ],
+  });
+  await h.app.load(xpr);
+  watchers = h.liveWatchers();
+  assert.equal(watchers.length, 2);
+  assert.equal(watchers[0].pattern.pattern, '**/*');
+  assert.equal(watchers[1].pattern.pattern, '*');
+});
+
+test('load passes deferTopInference and resolves deferred top via index.inferTop before backend start', timeout, async t => {
+  const h = harness(t);
+  let capturedOptions;
+  let inferArg;
+  const xpr = h.xpr('Deferred');
+  const src = h.source('Deferred');
+  const origInferTop = indexer.HdlIndex.prototype.inferTop;
+  indexer.HdlIndex.prototype.inferTop = function stubInferTop(meta) {
+    inferArg = meta;
+    return 'inferred_top';
+  };
+  t.after(() => {
+    if (origInferTop === undefined) delete indexer.HdlIndex.prototype.inferTop;
+    else indexer.HdlIndex.prototype.inferTop = origInferTop;
+  });
+
+  h.load = async (_target, opts) => {
+    capturedOptions = opts;
+    return {
+      path: xpr, root: path.dirname(xpr), name: 'Deferred', top: '',
+      topInference: { preferredName: 'Deferred' },
+      warnings: [], sourceFiles: [src], includeDirs: [], defines: [],
+      filesets: [
+        { name: 'constrs_1', type: 'Constrs', top: '' },
+        { name: 'sources_1', type: 'DesignSrcs', top: '' },
+      ],
+      files: [{ path: src, fileset: 'sources_1', exists: true, enabled: true }],
+    };
+  };
+
+  await h.app.selectProject(xpr);
+  assert.equal(capturedOptions.deferTopInference, true);
+  assert.deepEqual(inferArg, { preferredName: 'Deferred' });
+  assert.equal(h.app.project.top, 'inferred_top');
+  assert.equal(h.app.project.filesets[0].top, '');
+  assert.equal(h.app.project.filesets[1].top, 'inferred_top');
+  assert.equal(h.lastStartOptions.project.top, 'inferred_top');
+});

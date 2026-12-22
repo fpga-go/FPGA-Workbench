@@ -16,8 +16,8 @@ fs.writeFileSync(path.join(onigRoot,'UPSTREAM.json'),JSON.stringify({
   source:`https://registry.npmjs.org/vscode-oniguruma/-/vscode-oniguruma-${onigPackage.version}.tgz`,
   file:'release/onig.wasm',sha256:crypto.createHash('sha256').update(fs.readFileSync(path.join(onigRoot,'onig.wasm'))).digest('hex')
 },null,2)+'\n');
-esbuild.buildSync({entryPoints:[path.join(__dirname, '../src/extension.js')],bundle:true,platform:'node',format:'cjs',target:'node20',external:['vscode'],outfile:path.join(__dirname,'../dist/extension.js')});
-esbuild.buildSync({entryPoints:[path.join(__dirname, '../src/filelist-cli.js')],bundle:true,platform:'node',format:'cjs',target:'node20',outfile:path.join(__dirname,'../skills/fpga-workbench-filelist/scripts/export-filelist.cjs')});
+esbuild.buildSync({entryPoints:[path.join(__dirname, '../src/extension.js')],bundle:true,minify:true,platform:'node',format:'cjs',target:'node20',external:['vscode'],outfile:path.join(__dirname,'../dist/extension.js')});
+esbuild.buildSync({entryPoints:[path.join(__dirname, '../src/filelist-cli.js')],bundle:true,minify:true,platform:'node',format:'cjs',target:'node20',outfile:path.join(__dirname,'../skills/fpga-workbench-filelist/scripts/export-filelist.cjs')});
 const skillRoot=path.join(__dirname,'../skills/fpga-workbench-filelist');
 fs.copyFileSync(path.join(__dirname,'../LICENSE.txt'),path.join(skillRoot,'LICENSE.txt'));
 const separator='\n\n----------------------------------------\n\n';

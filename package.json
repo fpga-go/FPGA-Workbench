@@ -2,7 +2,7 @@
   "name": "fpga-workbench",
   "displayName": "FPGA Workbench · 工程导航",
   "description": "任意目录打开文件夹，选中工程文件，剩下的交给我吧。",
-  "version": "0.2.42",
+  "version": "0.2.43",
   "publisher": "fpga-go",
   "icon": "media/fpga-go-marketplace.png",
   "galleryBanner": {
@@ -830,7 +830,7 @@
     "url": "https://github.com/fpga-go/FPGA-Workbench.git",
     "type": "git"
   },
-  "homepage": "https://github.com/fpga-go/FPGA-Workbench/tree/develop#readme",
+  "homepage": "https://github.com/fpga-go/FPGA-Workbench#readme",
   "bugs": {
     "url": "https://github.com/fpga-go/FPGA-Workbench/issues"
   }

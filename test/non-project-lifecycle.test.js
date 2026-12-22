@@ -258,12 +258,12 @@ function harness(t, options = {}) {
   return h;
 }
 
-test('package manifests expose openNonProject, setNonProjectScope, nonProject settings, version 0.2.42, and preserve grammars', timeout, () => {
+test('package manifests expose openNonProject, setNonProjectScope, nonProject settings, version 0.2.43, and preserve grammars', timeout, () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(path.join(rootDir, 'package-lock.json'), 'utf8'));
-  assert.equal(pkg.version, '0.2.42');
-  assert.equal(lock.version, '0.2.42');
-  assert.equal(lock.packages[''].version, '0.2.42');
+  assert.equal(pkg.version, '0.2.43');
+  assert.equal(lock.version, '0.2.43');
+  assert.equal(lock.packages[''].version, '0.2.43');
 
   const cmd = pkg.contributes.commands.find(c => c.command === 'fpgaWorkbench.openNonProject');
   assert.deepEqual(cmd, {
@@ -627,9 +627,9 @@ test('non-project watchers reload on structural add/delete, ignore skipped and e
   const watchers = h.liveWatchers();
   assert.equal(watchers.length, 2);
   assert.equal(canonical(watchers[0].pattern.base), canonical(root));
-  assert.equal(watchers[0].pattern.pattern, '**/*');
+  assert.equal(watchers[0].pattern.pattern, '**/*.{fdc,lpf,ndc,pdc,prf,sdc,sv,svh,v,vh,vhd,vhdl,xdc}');
   assert.equal(canonical(watchers[1].pattern.base), canonical(outsideInc));
-  assert.equal(watchers[1].pattern.pattern, '*');
+  assert.equal(watchers[1].pattern.pattern, '*.{sv,svh,v,vh,vhd,vhdl}');
 
   const rootWatcher = watchers[0];
 
@@ -815,4 +815,48 @@ test('non-project end-to-end with real loadProject supports hierarchy and cross-
 
   // Verify no .vscode folder was ever created in the opened workspace directory
   assert.equal(fs.existsSync(path.join(scratch, '.vscode')), false);
+});
+
+test('non-project load reads each HDL source file exactly once and infers top via HdlIndex', timeout, async t => {
+  const scratch = await fsp.mkdtemp(path.join(os.tmpdir(), 'fpga-nonproj-readonce-'));
+  t.after(async () => { await fsp.rm(scratch, { recursive: true, force: true }); });
+
+  await fsp.mkdir(path.join(scratch, 'rtl'), { recursive: true });
+  const topFile = path.join(scratch, 'rtl', 'top.v');
+  const midFile = path.join(scratch, 'rtl', 'mid.sv');
+  const leafFile = path.join(scratch, 'rtl', 'leaf.vhd');
+
+  await fsp.writeFile(topFile, 'module top(input wire clk);\n  mid u_mid(.clk(clk));\nendmodule\n', 'utf8');
+  await fsp.writeFile(midFile, 'module mid(input logic clk);\n  leaf u_leaf(.clk(clk));\nendmodule\n', 'utf8');
+  await fsp.writeFile(leafFile, 'library ieee;\nentity leaf is port (clk : in bit); end entity;\narchitecture rtl of leaf is begin end architecture;\n', 'utf8');
+
+  const diskReadCounts = new Map();
+  const extReadCounts = new Map();
+  const origReadFile = fsp.readFile;
+  fsp.readFile = async function patchedReadFile(target, ...rest) {
+    if (typeof target === 'string' && canonical(target).startsWith(canonical(scratch))) {
+      const k = canonical(target);
+      diskReadCounts.set(k, (diskReadCounts.get(k) || 0) + 1);
+    }
+    return origReadFile.call(this, target, ...rest);
+  };
+  t.after(() => { fsp.readFile = origReadFile; });
+
+  const h = harness(t, { realFs: true, workspaceFolders: [scratch] });
+  const origRead = h.read;
+  h.read = async (file, ...args) => {
+    const k = canonical(file);
+    extReadCounts.set(k, (extReadCounts.get(k) || 0) + 1);
+    return origRead(file, ...args);
+  };
+
+  await h.app.openNonProject(h.vscode.Uri.file(scratch));
+
+  assert.equal(h.app.project.top, 'top');
+  assert.equal(h.app.project.filesets.find(s => /^(designsrcs|design)$/i.test(s.type))?.top, 'top');
+  for (const file of [topFile, midFile, leafFile]) {
+    const k = canonical(file);
+    assert.equal(extReadCounts.get(k), 1, `extension readSource should read ${path.basename(file)} exactly once`);
+    assert.equal(diskReadCounts.get(k), 1, `disk readFile should read ${path.basename(file)} exactly once`);
+  }
 });
