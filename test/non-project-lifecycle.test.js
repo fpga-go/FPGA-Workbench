@@ -258,12 +258,12 @@ function harness(t, options = {}) {
   return h;
 }
 
-test('package manifests expose openNonProject, setNonProjectScope, nonProject settings, version 0.2.43, and preserve grammars', timeout, () => {
+test('package manifests expose openNonProject, setNonProjectScope, nonProject settings, version 0.2.44, and preserve grammars', timeout, () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(path.join(rootDir, 'package-lock.json'), 'utf8'));
-  assert.equal(pkg.version, '0.2.43');
-  assert.equal(lock.version, '0.2.43');
-  assert.equal(lock.packages[''].version, '0.2.43');
+  assert.equal(pkg.version, '0.2.44');
+  assert.equal(lock.version, '0.2.44');
+  assert.equal(lock.packages[''].version, '0.2.44');
 
   const cmd = pkg.contributes.commands.find(c => c.command === 'fpgaWorkbench.openNonProject');
   assert.deepEqual(cmd, {
