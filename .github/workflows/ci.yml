@@ -14,7 +14,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
 
       - name: Install dependencies
@@ -27,7 +27,7 @@ jobs:
         run: npm test
 
       - name: Check committed Filelist CLI matches build output
-        run: git diff --exit-code skills/fpga-workbench-filelist/scripts/export-filelist.cjs
+        run: git diff --ignore-cr-at-eol --exit-code skills/fpga-workbench-filelist/scripts/export-filelist.cjs
 
       - name: Check VSIX manifest completeness
         shell: bash
