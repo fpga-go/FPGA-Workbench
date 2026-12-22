@@ -24,6 +24,9 @@ jobs:
         run: npm run build
 
       - name: Run tests
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: npm test
 
       - name: Check committed Filelist CLI matches build output
