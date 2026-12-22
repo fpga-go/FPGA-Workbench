@@ -1,8 +1,8 @@
 {
   "name": "fpga-workbench",
   "displayName": "FPGA Workbench · 工程导航",
-  "description": "打开 Vivado .xpr，浏览工程文件和模块层级，跳转 Verilog/SystemVerilog 模块、端口与信号。",
-  "version": "0.2.11",
+  "description": "任意目录打开文件夹，选中工程文件，剩下的交给我吧。",
+  "version": "0.2.44",
   "publisher": "fpga-go",
   "icon": "media/fpga-go-marketplace.png",
   "galleryBanner": {
@@ -21,13 +21,26 @@
   "keywords": [
     "FPGA",
     "Vivado",
+    "Lattice",
+    "Microsemi",
+    "Libero",
     "Verilog",
     "SystemVerilog",
-    "XPR"
+    "VHDL",
+    "XPR",
+    "LPF",
+    "LDF",
+    "PRJX"
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
-    "onStartupFinished"
+    "onLanguage:verilog",
+    "onLanguage:systemverilog",
+    "onLanguage:vhdl",
+    "workspaceContains:**/*.xpr",
+    "workspaceContains:**/*.lpf",
+    "workspaceContains:**/*.ldf",
+    "workspaceContains:**/*.prjx"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
@@ -42,25 +55,77 @@
     "package": "node scripts/package.js"
   },
   "dependencies": {
-    "fast-xml-parser": "^5.3.0"
+    "fast-xml-parser": "^5.3.0",
+    "vscode-oniguruma": "2.0.1",
+    "vscode-textmate": "9.3.2"
   },
   "devDependencies": {
     "@vscode/vsce": "^3.7.0",
-    "esbuild": "^0.25.0",
-    "vscode-oniguruma": "2.0.1",
-    "vscode-textmate": "9.3.2"
+    "esbuild": "^0.25.0"
   },
   "contributes": {
     "commands": [
       {
-        "command": "fpgaWorkbench.selectProject",
-        "title": "选择 Vivado 工程 (.xpr)",
+        "command": "fpgaWorkbench.enableLint",
+        "title": "启用语法检查",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.disableLint",
+        "title": "关闭语法检查",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.configureLint",
+        "title": "语法检查开关与工具",
+        "category": "FPGA",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "fpgaWorkbench.runLint",
+        "title": "检查当前文件或工程语法",
+        "category": "FPGA",
+        "icon": "$(play)"
+      },
+      {
+        "command": "fpgaWorkbench.showLintOutput",
+        "title": "查看语法检查输出",
+        "category": "FPGA",
+        "icon": "$(output)"
+      },
+      {
+        "command": "fpgaWorkbench.selectLintTool",
+        "title": "选择语法检查工具",
+        "category": "FPGA",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "fpgaWorkbench.selectManualLintTool",
+        "title": "手动选择语法检查工具路径",
         "category": "FPGA",
         "icon": "$(folder-opened)"
       },
       {
+        "command": "fpgaWorkbench.selectProject",
+        "title": "选择 FPGA 工程",
+        "category": "FPGA",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "fpgaWorkbench.openNonProject",
+        "title": "非工程模式：打开源码目录或文件",
+        "category": "FPGA",
+        "icon": "$(folder-library)"
+      },
+      {
+        "command": "fpgaWorkbench.setNonProjectScope",
+        "title": "非工程模式：设置扫描范围",
+        "category": "FPGA",
+        "icon": "$(target)"
+      },
+      {
         "command": "fpgaWorkbench.switchProject",
-        "title": "切换工程 (.xpr)",
+        "title": "切换工程",
         "category": "FPGA",
         "icon": "$(folder-opened)"
       },
@@ -120,6 +185,21 @@
         "command": "fpgaWorkbench.parentConnections",
         "title": "查找引用（当前工程）",
         "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.selectColorScheme",
+        "title": "选择语法配色方案",
+        "category": "FPGA Workbench"
+      },
+      {
+        "command": "fpgaWorkbench.copyInstantiation",
+        "title": "生成并复制当前模块实例化模板",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.insertInstantiation",
+        "title": "插入工程模块实例化模板",
+        "category": "FPGA"
       }
     ],
     "viewsContainers": {
@@ -140,22 +220,58 @@
         {
           "id": "fpgaWorkbench.hierarchy",
           "name": "模块层级"
+        },
+        {
+          "id": "fpgaWorkbench.lint",
+          "name": "Lint"
         }
       ]
     },
     "viewsWelcome": [
       {
         "view": "fpgaWorkbench.files",
-        "contents": "任意目录打开文件夹，选中.xpr，剩下的交给我吧。\n[选择 .xpr](command:fpgaWorkbench.selectProject)",
+        "contents": "任意目录打开文件夹，选中工程文件，或直接打开源码目录。\n支持 Vivado (.xpr) · Diamond (.lpf / .ldf) · Libero (.prjx) · Filelist · 非工程模式\n[选择工程](command:fpgaWorkbench.selectProject)\n[非工程模式（目录 / 源码）](command:fpgaWorkbench.openNonProject)",
         "when": "!fpgaWorkbench.hasProject"
       }
     ],
     "menus": {
       "view/title": [
         {
+          "command": "fpgaWorkbench.runLint",
+          "when": "view == fpgaWorkbench.lint",
+          "group": "navigation@1"
+        },
+        {
+          "command": "fpgaWorkbench.selectLintTool",
+          "when": "view == fpgaWorkbench.lint",
+          "group": "navigation@2"
+        },
+        {
+          "command": "fpgaWorkbench.showLintOutput",
+          "when": "view == fpgaWorkbench.lint",
+          "group": "navigation@3"
+        },
+        {
+          "command": "fpgaWorkbench.configureLint",
+          "when": "view == fpgaWorkbench.lint"
+        },
+        {
+          "command": "fpgaWorkbench.selectManualLintTool",
+          "when": "view == fpgaWorkbench.lint"
+        },
+        {
           "command": "fpgaWorkbench.selectProject",
           "when": "view == fpgaWorkbench.files && !fpgaWorkbench.hasProject",
           "group": "navigation@1"
+        },
+        {
+          "command": "fpgaWorkbench.openNonProject",
+          "when": "view == fpgaWorkbench.files && !fpgaWorkbench.hasProject",
+          "group": "navigation@2"
+        },
+        {
+          "command": "fpgaWorkbench.openNonProject",
+          "when": "view == fpgaWorkbench.files && fpgaWorkbench.hasProject"
         },
         {
           "command": "fpgaWorkbench.switchProject",
@@ -163,14 +279,19 @@
           "group": "navigation@1"
         },
         {
-          "command": "fpgaWorkbench.closeProject",
-          "when": "view == fpgaWorkbench.files && fpgaWorkbench.hasProject",
-          "group": "navigation@3"
+          "command": "fpgaWorkbench.setNonProjectScope",
+          "when": "view == fpgaWorkbench.files && fpgaWorkbench.loaded && fpgaWorkbench.nonProject",
+          "group": "navigation@2"
         },
         {
           "command": "fpgaWorkbench.refresh",
           "when": "view == fpgaWorkbench.files && fpgaWorkbench.hasProject",
-          "group": "navigation@2"
+          "group": "navigation@3"
+        },
+        {
+          "command": "fpgaWorkbench.closeProject",
+          "when": "view == fpgaWorkbench.files && fpgaWorkbench.hasProject",
+          "group": "navigation@4"
         },
         {
           "command": "fpgaWorkbench.selectFileset",
@@ -196,6 +317,11 @@
       ],
       "view/item/context": [
         {
+          "command": "fpgaWorkbench.setNonProjectScope",
+          "when": "view == fpgaWorkbench.files && viewItem == fpgaWorkbench.project && fpgaWorkbench.nonProject",
+          "group": "project@0"
+        },
+        {
           "command": "fpgaWorkbench.switchProject",
           "when": "view == fpgaWorkbench.files && viewItem == fpgaWorkbench.project",
           "group": "project@1"
@@ -206,21 +332,53 @@
           "group": "project@2"
         }
       ],
+      "explorer/context": [
+        {
+          "command": "fpgaWorkbench.openNonProject",
+          "when": "explorerResourceIsFolder || resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "navigation@10"
+        }
+      ],
       "editor/context": [
         {
+          "command": "fpgaWorkbench.openNonProject",
+          "when": "!fpgaWorkbench.editorInProject && resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "navigation@15"
+        },
+        {
+          "command": "fpgaWorkbench.configureLint",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "navigation@14"
+        },
+        {
+          "command": "fpgaWorkbench.runLint",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "navigation@13"
+        },
+        {
           "command": "fpgaWorkbench.peekDefinition",
-          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh)$/",
+          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@10"
         },
         {
           "command": "fpgaWorkbench.gotoDefinition",
-          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh)$/",
+          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@11"
         },
         {
           "command": "fpgaWorkbench.parentConnections",
-          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh)$/",
+          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@12"
+        },
+        {
+          "command": "fpgaWorkbench.copyInstantiation",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "fpgaWorkbench.instantiation@1"
+        },
+        {
+          "command": "fpgaWorkbench.insertInstantiation",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "fpgaWorkbench.instantiation@2"
         }
       ]
     },
@@ -246,23 +404,191 @@
           "SystemVerilog"
         ],
         "configuration": "language-configuration.json"
+      },
+      {
+        "id": "vhdl",
+        "extensions": [
+          ".vhd",
+          ".vhdl"
+        ],
+        "aliases": [
+          "VHDL",
+          "vhdl"
+        ],
+        "configuration": "vhdl-language-configuration.json"
+      },
+      {
+        "id": "tcl",
+        "extensions": [
+          ".tcl"
+        ],
+        "aliases": [
+          "Tcl",
+          "tcl"
+        ],
+        "configuration": "tcl-language-configuration.json"
+      },
+      {
+        "id": "xdc",
+        "extensions": [
+          ".xdc"
+        ],
+        "aliases": [
+          "Xilinx Design Constraints",
+          "xdc"
+        ],
+        "configuration": "tcl-language-configuration.json"
+      },
+      {
+        "id": "sdc",
+        "extensions": [
+          ".sdc",
+          ".fdc",
+          ".ndc"
+        ],
+        "aliases": [
+          "Synopsys Design Constraints",
+          "sdc"
+        ],
+        "configuration": "tcl-language-configuration.json"
+      },
+      {
+        "id": "pdc",
+        "extensions": [
+          ".pdc"
+        ],
+        "aliases": [
+          "Physical Design Constraints",
+          "pdc"
+        ],
+        "configuration": "tcl-language-configuration.json"
+      },
+      {
+        "id": "lpf",
+        "extensions": [
+          ".lpf",
+          ".prf"
+        ],
+        "aliases": [
+          "Lattice Preferences",
+          "lpf"
+        ],
+        "configuration": "lpf-language-configuration.json"
       }
     ],
     "grammars": [
       {
         "language": "verilog",
         "scopeName": "source.verilog",
-        "path": "syntaxes/hdl.tmLanguage.json"
+        "path": "syntaxes/hdl.tmLanguage.json",
+        "unbalancedBracketScopes": [
+          "meta.identifier",
+          "meta.instance.name",
+          "entity.name.type",
+          "entity.name.function",
+          "entity.name.section",
+          "entity.name.label",
+          "support.function",
+          "support.type.scope",
+          "storage.type.user-defined",
+          "storage.type.userdefined",
+          "variable.other.constant"
+        ]
       },
       {
         "language": "systemverilog",
         "scopeName": "source.systemverilog",
-        "path": "syntaxes/systemverilog.tmLanguage.json"
+        "path": "syntaxes/systemverilog.tmLanguage.json",
+        "unbalancedBracketScopes": [
+          "meta.identifier",
+          "meta.instance.name",
+          "entity.name.type",
+          "entity.name.function",
+          "entity.name.section",
+          "entity.name.label",
+          "support.function",
+          "support.type.scope",
+          "storage.type.user-defined",
+          "storage.type.userdefined",
+          "variable.other.constant"
+        ]
+      },
+      {
+        "language": "tcl",
+        "scopeName": "source.tcl",
+        "path": "syntaxes/tcl.tmLanguage.json"
+      },
+      {
+        "language": "xdc",
+        "scopeName": "source.xdc",
+        "path": "syntaxes/xdc.tmLanguage.json"
+      },
+      {
+        "language": "sdc",
+        "scopeName": "source.sdc",
+        "path": "syntaxes/sdc.tmLanguage.json"
+      },
+      {
+        "language": "pdc",
+        "scopeName": "source.pdc",
+        "path": "syntaxes/pdc.tmLanguage.json"
+      },
+      {
+        "language": "lpf",
+        "scopeName": "source.lpf",
+        "path": "syntaxes/lpf.tmLanguage.json"
+      },
+      {
+        "language": "vhdl",
+        "scopeName": "source.vhdl",
+        "path": "syntaxes/vhdl.tmLanguage.json"
       }
     ],
     "configuration": {
       "title": "FPGA Workbench",
       "properties": {
+        "fpgaWorkbench.highlighting.mode": {
+          "type": "string",
+          "enum": [
+            "theme",
+            "fixed",
+            "custom"
+          ],
+          "enumDescriptions": [
+            "跟随当前主题。",
+            "使用此前版本的固定深浅配色。",
+            "使用自定义颜色，未填写的类别沿用固定配色。"
+          ],
+          "scope": "window",
+          "default": "theme",
+          "description": "HDL 语法配色。修改后立即生效。"
+        },
+        "fpgaWorkbench.lint.ignoreTimescaleWarnings": {
+          "type": "boolean",
+          "scope": "resource",
+          "default": true,
+          "description": "忽略 timescale 警告。语法错误仍会报告。"
+        },
+        "fpgaWorkbench.lint.verbose": {
+          "type": "boolean",
+          "scope": "resource",
+          "default": false,
+          "description": "输出完整编译命令和参数。"
+        },
+        "fpgaWorkbench.lint.runOnSave": {
+          "type": "boolean",
+          "scope": "resource",
+          "default": true,
+          "description": "保存 HDL 文件后自动检查。"
+        },
+        "fpgaWorkbench.lint.timeoutMs": {
+          "type": "integer",
+          "scope": "resource",
+          "minimum": 1000,
+          "maximum": 600000,
+          "default": 30000,
+          "description": "每个编译步骤的超时毫秒数。"
+        },
         "fpgaWorkbench.backend": {
           "type": "string",
           "enum": [
@@ -313,9 +639,188 @@
           "type": "boolean",
           "default": true,
           "description": "监听工程文件在编辑器外的更改。"
+        },
+        "fpgaWorkbench.highlighting.lightColors": {
+          "type": "object",
+          "scope": "window",
+          "default": {},
+          "additionalProperties": false,
+          "description": "浅色主题的自定义语法颜色。仅 custom 模式生效。",
+          "properties": {
+            "text": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "普通文字，使用 #RRGGBB。"
+            },
+            "comment": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "注释，使用 #RRGGBB。"
+            },
+            "string": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "字符串，使用 #RRGGBB。"
+            },
+            "number": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "数字，使用 #RRGGBB。"
+            },
+            "declaration": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "模块声明，使用 #RRGGBB。"
+            },
+            "type": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "数据类型，使用 #RRGGBB。"
+            },
+            "assignment": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "赋值，使用 #RRGGBB。"
+            },
+            "keyword": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "流程关键字，使用 #RRGGBB。"
+            },
+            "module": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "模块类型，使用 #RRGGBB。"
+            },
+            "function": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "函数，使用 #RRGGBB。"
+            },
+            "macro": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "宏，使用 #RRGGBB。"
+            }
+          }
+        },
+        "fpgaWorkbench.highlighting.darkColors": {
+          "type": "object",
+          "scope": "window",
+          "default": {},
+          "additionalProperties": false,
+          "description": "深色主题的自定义语法颜色。仅 custom 模式生效。",
+          "properties": {
+            "text": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "普通文字，使用 #RRGGBB。"
+            },
+            "comment": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "注释，使用 #RRGGBB。"
+            },
+            "string": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "字符串，使用 #RRGGBB。"
+            },
+            "number": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "数字，使用 #RRGGBB。"
+            },
+            "declaration": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "模块声明，使用 #RRGGBB。"
+            },
+            "type": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "数据类型，使用 #RRGGBB。"
+            },
+            "assignment": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "赋值，使用 #RRGGBB。"
+            },
+            "keyword": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "流程关键字，使用 #RRGGBB。"
+            },
+            "module": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "模块类型，使用 #RRGGBB。"
+            },
+            "function": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "函数，使用 #RRGGBB。"
+            },
+            "macro": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "宏，使用 #RRGGBB。"
+            }
+          }
+        },
+        "fpgaWorkbench.navigation.candidateList": {
+          "type": "string",
+          "scope": "window",
+          "enum": [
+            "summary",
+            "native"
+          ],
+          "enumDescriptions": [
+            "显示只读候选页，保留 Ctrl+左键入口。",
+            "使用 VS Code 原生候选列表。"
+          ],
+          "default": "native",
+          "description": "导航候选显示方式。修改后下次查询生效。"
+        },
+        "fpgaWorkbench.instantiation.portComments": {
+          "type": "boolean",
+          "default": true,
+          "description": "在实例化模板中显示端口方向和类型注释。"
+        },
+        "fpgaWorkbench.nonProject.maxDepth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32,
+          "default": 10,
+          "description": "非工程模式最大递归子目录深度（0 仅扫描当前目录）。"
+        },
+        "fpgaWorkbench.nonProject.maxFiles": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50000,
+          "default": 5000,
+          "description": "非工程模式最多索引的源码与约束文件数。"
+        },
+        "fpgaWorkbench.nonProject.excludeDirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "非工程模式额外排除的目录名或相对路径，例如 backup、sim/wave。"
         }
       }
-    }
+    },
+    "snippets": [
+      {
+        "language": "verilog",
+        "path": "./snippets/hdl-sections.json"
+      },
+      {
+        "language": "systemverilog",
+        "path": "./snippets/hdl-sections.json"
+      }
+    ]
   },
   "author": {
     "name": "fpga-go",
@@ -325,7 +830,7 @@
     "url": "https://github.com/fpga-go/FPGA-Workbench.git",
     "type": "git"
   },
-  "homepage": "https://github.com/fpga-go/FPGA-Workbench/tree/develop#readme",
+  "homepage": "https://github.com/fpga-go/FPGA-Workbench#readme",
   "bugs": {
     "url": "https://github.com/fpga-go/FPGA-Workbench/issues"
   }

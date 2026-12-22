@@ -100,7 +100,7 @@ async function resolveElaboratedDefinition({ uri, text, position, execute, readT
  */
 async function resolveElaboratedParentConnections({ uri, text, position, query, execute, readText, token, options = {} }) {
   const { declaration, module: owner } = query || {};
-  if (!owner || !declaration || !['module', 'port'].includes(declaration.kind) || token?.isCancellationRequested) return [];
+  if (!owner || !declaration || !['module', 'port', 'parameter'].includes(declaration.kind) || token?.isCancellationRequested) return [];
   const filePath = uriKey(uri);
   if (canonical(owner.path) !== filePath) return [];
   const active = await execute('slang.getInstancesOfModule', [owner.name]);
@@ -131,9 +131,9 @@ async function resolveElaboratedParentConnections({ uri, text, position, query, 
       if (paths.has(itemPath) && item.kind === 'Instance' && item.declName === owner.name && item.declLoc && item.instLoc &&
           uriKey(item.declLoc.uri) === filePath && samePosition(item.declLoc.range.start, positionAt(text, owner.bodyStart))) {
         let portMatches = true;
-        if (declaration.kind === 'port') {
+        if (declaration.kind === 'port' || declaration.kind === 'parameter') {
           const members = item.children?.length ? item.children : await execute('slang.getScope', [itemPath]);
-          portMatches = (members || []).some(member => member.kind === 'Port' && member.instName === declaration.name && member.instLoc &&
+          portMatches = (members || []).some(member => member.kind === (declaration.kind === 'parameter' ? 'Param' : 'Port') && member.instName === declaration.name && member.instLoc &&
             uriKey(member.instLoc.uri) === filePath && samePosition(member.instLoc.range.start, positionAt(text, declaration.start)));
         }
         if (portMatches) {
@@ -149,12 +149,21 @@ async function resolveElaboratedParentConnections({ uri, text, position, query, 
           // therefore be an inactive preprocessor branch; never choose it by
           // name or token order. Show the confirmed instance when the source has
           // no unique unconditional connection (also covers positional / .*).
-          const uniquePort = declaration.kind === 'port' && ports.length === 1 && !ports[0].conditional;
+          // An elaborated instance confirms its enclosing source branch. A port
+          // in exactly that branch inherits this confirmation; nested or sibling
+          // branches still need their own proof and must remain excluded.
+          const uniquePort = declaration.kind === 'port' && ports.length === 1 &&
+            (!ports[0].conditional || (instance.conditionalContext !== undefined &&
+              ports[0].conditionalContext === instance.conditionalContext));
           let target = options.target === 'port' && declaration.kind === 'port' && !uniquePort ? undefined : uniquePort ? ports[0] : instance;
+          if (declaration.kind === 'parameter') {
+            const parameters = instance?.parameters.filter(parameter => parameter.name === declaration.name) || [];
+            target = parameters.length === 1 && !parameters[0].conditional ? parameters[0] : undefined;
+          }
           // Combined local/upstream peek requests the parent's actual source
           // expression. Empty or unsafe expressions add no signal preview;
           // an ambiguous connection retains only its confirmed instance name.
-          if (uniquePort && options.target === 'expression') target = connectionExpression(source.text, target);
+          if (uniquePort && options.target === 'expression') target = connectionExpression(source.text, { ...target, conditional: false });
           if (target) {
             const range = { start: positionAt(source.text, target.start), end: positionAt(source.text, target.end) };
             const offset = offsetAt(text, position);
@@ -210,6 +219,8 @@ class SlangBackend {
     this.status = 'idle';
     this.diagnostics = new Map();
     this.documents = new Map();
+    this.pendingDocs = new Map();
+    this.syncTimer = undefined;
     this.subscriptions = [];
     this.queue = Promise.resolve();
     this.scopeCache = new Map();
@@ -217,23 +228,30 @@ class SlangBackend {
 
   log(message) { this.output?.appendLine(`[slang] ${message}`); }
 
-  async start({ context, project, output, onChange }) {
+  async start({ context, project, output, onChange, texts }) {
     await this.stop();
     this.status = 'starting';
     const vscode = this.vscode = require('vscode');
     this.output = output;
     this.project = project;
     this.onChange = onChange;
-    this.sourceSet = new Set(project.sourceFiles.map(canonical));
+    this.sourceSet = new Set((project.sourceFiles || []).map(canonical));
     const settings = vscode.workspace.getConfiguration('fpgaWorkbench');
     if (settings.get('backend', 'auto') === 'builtin') { this.status = 'disabled'; return false; }
+    if (!(project.sourceFiles || []).some(file => /\.(sv|v)$/i.test(file))) {
+      this.status = project.sourceFiles?.some(file => /\.vhdl?$/i.test(file)) ? '结构索引 (VHDL)' : '结构索引';
+      return false;
+    }
     this.encoding = settings.get('sourceEncoding', 'auto');
     const configured = settings.get('slangPath', '');
     const executable = configured || path.join(context.extensionPath, 'vendor', 'slang', process.platform === 'win32' ? 'slang-server.exe' : 'slang-server');
     try {
       if (configured && !path.isAbsolute(configured)) throw new Error('slangPath 必须是绝对路径。');
       await fs.access(executable);
-      const hash = crypto.createHash('sha1').update(canonical(project.path)).digest('hex');
+      const cacheKey = project.projectType === 'nonproject' && project.root
+        ? `${canonical(project.path)}|${canonical(project.root)}`
+        : canonical(project.path);
+      const hash = crypto.createHash('sha1').update(cacheKey).digest('hex');
       const root = this.cacheRoot = path.join(context.globalStorageUri.fsPath, hash);
       await fs.mkdir(path.join(root, '.slang', 'local'), { recursive: true });
       const build = path.join(root, 'project.f');
@@ -279,12 +297,20 @@ class SlangBackend {
       this.commands = new Set(initialized.capabilities?.executeCommandProvider?.commands || []);
       client.notify('initialized', {});
       this.running = true;
+      const openByKey = new Map();
+      for (const doc of vscode.workspace.textDocuments) {
+        if (doc.uri.scheme === 'file') openByKey.set(canonical(doc.uri.fsPath), doc);
+      }
       // didOpen provides decoded text for legacy GBK files without rewriting them.
-      // All files also remain available when the server has no directory index.
+      // Reuse texts already decoded by Workbench.load() to avoid duplicate disk I/O.
       for (const file of project.sourceFiles) {
-        const open = vscode.workspace.textDocuments.find(doc => canonical(doc.uri.fsPath) === canonical(file));
+        if (!hdl(file)) continue;
+        const fileKey = canonical(file);
+        const open = openByKey.get(fileKey);
         if (open) this.syncDocument(open);
-        else {
+        else if (texts?.has(fileKey)) {
+          this.syncText(vscode.Uri.file(file).toString(), texts.get(fileKey));
+        } else {
           const decoded = decodeSource(await fs.readFile(file), this.encoding);
           this.syncText(vscode.Uri.file(file).toString(), decoded.text);
           if (decoded.encoding !== 'utf-8') this.log(`已按 ${decoded.encoding} 解码：${file}`);
@@ -299,10 +325,11 @@ class SlangBackend {
         if (this.belongs(document)) event(() => this.syncDocument(document));
       }));
       this.subscriptions.push(vscode.workspace.onDidChangeTextDocument(change => {
-        if (this.belongs(change.document)) event(() => this.syncDocument(change.document));
+        if (this.belongs(change.document)) this.scheduleSync(change.document, event);
       }));
       this.subscriptions.push(vscode.workspace.onDidSaveTextDocument(document => {
         if (this.belongs(document)) event(() => {
+          this.flushPendingDocs();
           this.syncDocument(document);
           this.client.notify('textDocument/didSave', { textDocument: { uri: document.uri.toString() }, text: document.getText() });
           this.onChange?.();
@@ -310,6 +337,7 @@ class SlangBackend {
       }));
       this.subscriptions.push(vscode.workspace.onDidCloseTextDocument(document => {
         if (this.belongs(document)) event(async () => {
+          this.pendingDocs.delete(document.uri.toString());
           // Closing a dirty editor can discard its unsaved text. Keep the server's
           // decoded document open, but restore the actual disk contents.
           const decoded = decodeSource(await fs.readFile(document.uri.fsPath), this.encoding);
@@ -346,7 +374,30 @@ class SlangBackend {
     this.designDirty = uri;
   }
 
-  syncDocument(document) { if (this.belongs(document)) this.syncText(document.uri.toString(), document.getText()); }
+  syncDocument(document) {
+    if (!this.belongs(document)) return;
+    this.pendingDocs.delete(document.uri.toString());
+    this.syncText(document.uri.toString(), document.getText());
+  }
+
+  scheduleSync(document, event) {
+    this.pendingDocs.set(document.uri.toString(), document);
+    clearTimeout(this.syncTimer);
+    this.syncTimer = setTimeout(() => {
+      this.syncTimer = undefined;
+      event(() => this.flushPendingDocs());
+    }, 250);
+  }
+
+  flushPendingDocs() {
+    clearTimeout(this.syncTimer);
+    this.syncTimer = undefined;
+    if (!this.pendingDocs.size) return;
+    const docs = [...this.pendingDocs.values()];
+    this.pendingDocs.clear();
+    for (const doc of docs) this.syncDocument(doc);
+  }
+
   range(range) { return new this.vscode.Range(range.start.line, range.start.character, range.end.line, range.end.character); }
   locations(result) {
     if (!result) return null;
@@ -361,6 +412,7 @@ class SlangBackend {
     if (!this.running || !this.belongs(document)) return null;
     try {
       await this.queue;
+      this.flushPendingDocs();
       this.syncDocument(document);
       const text = document.getText();
       const result = await this.client.request('textDocument/definition', {
@@ -382,6 +434,7 @@ class SlangBackend {
     if (!this.running || !this.belongs(document)) return null;
     try {
       await this.queue;
+      this.flushPendingDocs();
       this.syncDocument(document);
       return this.locations(await this.client.request('textDocument/references', {
         textDocument: { uri: document.uri.toString() }, position: { line: position.line, character: position.character },
@@ -394,6 +447,7 @@ class SlangBackend {
     try {
       await this.queue;
       if (token?.isCancellationRequested || !this.commands.has('slang.getInstancesOfModule') || !this.commands.has('slang.getScope')) return [];
+      this.flushPendingDocs();
       this.syncDocument(document);
       const text = document.getText();
       await this.flushDesign();
@@ -416,6 +470,7 @@ class SlangBackend {
     return this.scopeCache.get(key);
   }
   async flushDesign() {
+    this.flushPendingDocs();
     if (!this.designDirty) return;
     const uri = this.designDirty;
     this.designDirty = undefined;
@@ -437,13 +492,22 @@ class SlangBackend {
     try { await this.queue; await this.flushDesign(); return await this.cachedExecute('slang.getScope', [scope]) || []; }
     catch (error) { this.log(error.message); return []; }
   }
+  async instancePaths(moduleName) {
+    if (!this.running || !moduleName || !this.commands?.has('slang.getInstancesOfModule')) return [];
+    try {
+      await this.queue;
+      await this.flushDesign();
+      const items = await this.cachedExecute('slang.getInstancesOfModule', [moduleName]);
+      return (items || []).map(item => item.instPath).filter(Boolean);
+    } catch (error) { this.log(error.message); return []; }
+  }
   async showHierarchy(hierPath) {
     if (!this.running || !this.commands.has('slang.showHierLocation')) return;
     try { await this.execute('slang.showHierLocation', [{ hierPath, takeFocus: true }]); }
     catch (error) { this.log(error.message); }
   }
   async changed(uri, type = 2) {
-    if (!this.running) return;
+    if (!this.running || !hdl(uri.fsPath)) return;
     const client = this.client;
     try {
       const open = this.vscode.workspace.textDocuments.find(document => document.uri.toString() === uri.toString());
@@ -454,6 +518,7 @@ class SlangBackend {
         this.client.notify('textDocument/didSave', { textDocument: { uri: uri.toString() }, text: decoded.text });
       }
       if (type === 3) {
+        this.pendingDocs.delete(uri.toString());
         this.client.notify('textDocument/didClose', { textDocument: { uri: uri.toString() } });
         this.documents.delete(uri.toString());
       }
@@ -466,6 +531,9 @@ class SlangBackend {
   async stop() {
     this.running = false;
     this.status = 'stopped';
+    clearTimeout(this.syncTimer);
+    this.syncTimer = undefined;
+    this.pendingDocs.clear();
     for (const subscription of this.subscriptions) subscription.dispose();
     this.subscriptions = [];
     await this.queue.catch(() => {});
