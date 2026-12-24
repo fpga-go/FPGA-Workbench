@@ -15,7 +15,6 @@
 !skills/fpga-workbench-filelist/THIRD_PARTY_NOTICES.txt
 !media/fpga.svg
 !media/fpga-go-marketplace.png
-!media/navigation-overview.png
 !syntaxes/*.json
 !snippets/*.json
 !vendor/slang/**

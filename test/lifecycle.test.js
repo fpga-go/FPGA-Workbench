@@ -148,8 +148,29 @@ function harness(t) {
       fs: { writeFile: async () => { throw new Error('Lifecycle tests must not write project files.'); } },
     },
     languages: {
-      registerDefinitionProvider: (selector, provider) => {if(selector.scheme==='fpga-candidates')h.candidateDefinitionProvider=provider;else h.definitionProvider = provider; return disposable(); },
-      registerCodeLensProvider: (_selector,provider) => {h.candidateLensProvider=provider;return disposable();},
+      registerDefinitionProvider: (selector, provider) => {
+        if (selector?.scheme === 'fpga-candidates') h.candidateDefinitionProvider = provider;
+        else if (Array.isArray(selector) && selector.some(s => /\bxdc\b/i.test(s?.pattern || ''))) h.constraintDefinitionProvider = provider;
+        else h.definitionProvider = provider;
+        return disposable();
+      },
+      registerCodeLensProvider: (selector, provider) => {
+        if (selector?.scheme === 'fpga-candidates') h.candidateLensProvider = provider;
+        else h.portCodeLensProvider = provider;
+        return disposable();
+      },
+      registerHoverProvider: (selector, provider) => {
+        if (Array.isArray(selector) && selector.some(s => /\bxdc\b/i.test(s?.pattern || ''))) h.constraintHoverProvider = provider;
+        else h.hoverProvider = provider;
+        return disposable();
+      },
+      createDiagnosticCollection: name => {
+        const entries = new Map();
+        const col = { ...disposable(), name, entries, set: (u, d) => entries.set(u.toString(), d), clear: () => entries.clear() };
+        h.diagnosticCollections ??= new Map();
+        h.diagnosticCollections.set(name, col);
+        return col;
+      },
       registerReferenceProvider: (_selector, provider) => { h.referenceProvider = provider; return disposable(); },
       registerDocumentSymbolProvider: (selector, provider) => {
         h.symbolSelector = selector; h.symbolProvider = provider;

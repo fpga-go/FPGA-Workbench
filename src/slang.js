@@ -218,6 +218,7 @@ class SlangBackend {
     this.running = false;
     this.status = 'idle';
     this.diagnostics = new Map();
+    this.onDiagnostics = undefined;
     this.documents = new Map();
     this.pendingDocs = new Map();
     this.syncTimer = undefined;
@@ -228,13 +229,14 @@ class SlangBackend {
 
   log(message) { this.output?.appendLine(`[slang] ${message}`); }
 
-  async start({ context, project, output, onChange, texts }) {
+  async start({ context, project, output, onChange, onDiagnostics, texts }) {
     await this.stop();
     this.status = 'starting';
     const vscode = this.vscode = require('vscode');
     this.output = output;
     this.project = project;
     this.onChange = onChange;
+    this.onDiagnostics = onDiagnostics;
     this.sourceSet = new Set((project.sourceFiles || []).map(canonical));
     const settings = vscode.workspace.getConfiguration('fpgaWorkbench');
     if (settings.get('backend', 'auto') === 'builtin') { this.status = 'disabled'; return false; }
@@ -265,7 +267,10 @@ class SlangBackend {
         onNotification: (method, params) => {
           if (method === 'window/showMessage') this.log(params.message);
           if (method === 'slang/activeInstanceChanged') this.onChange?.();
-          if (method === 'textDocument/publishDiagnostics') this.diagnostics.set(params.uri, params.diagnostics || []);
+          if (method === 'textDocument/publishDiagnostics') {
+            this.diagnostics.set(params.uri, params.diagnostics || []);
+            this.onDiagnostics?.();
+          }
         },
         onRequest: async (method, params) => {
           if (method === 'window/showDocument') {
@@ -291,7 +296,7 @@ class SlangBackend {
       const initialized = await client.request('initialize', { processId: process.pid, rootUri,
         workspaceFolders: [{ uri: rootUri, name: project.name || 'FPGA project' }],
         capabilities: { workspace: { configuration: true }, window: { showDocument: { support: true } },
-          textDocument: { definition: { linkSupport: true }, synchronization: { didSave: true } },
+          textDocument: { definition: { linkSupport: true }, hover: { contentFormat: ['markdown', 'plaintext'] }, synchronization: { didSave: true } },
           general: { positionEncodings: ['utf-16'] } },
         clientInfo: { name: 'FPGA Workbench', version: '0.1.0' } }, { timeout: 60000 });
       this.commands = new Set(initialized.capabilities?.executeCommandProvider?.commands || []);
@@ -479,6 +484,29 @@ class SlangBackend {
     // source file is written; includeText retains unsaved editor contents.
     if (document) this.client.notify('textDocument/didSave', { textDocument: { uri }, text: document.text });
   }
+  async hover(document, position, token) {
+    if (!this.running || !this.belongs(document)) return null;
+    try {
+      await this.queue;
+      if (token?.isCancellationRequested) return null;
+      this.flushPendingDocs();
+      this.syncDocument(document);
+      const result = await this.client.request('textDocument/hover', {
+        textDocument: { uri: document.uri.toString() },
+        position: { line: position.line, character: position.character }
+      }, { token, timeout: 3000 });
+      const markdown = extractHoverMarkdown(result?.contents);
+      if (!markdown) return null;
+      return { markdown, range: result.range ? this.range(result.range) : undefined };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  getDiagnostics() {
+    return [...this.diagnostics.entries()].map(([uri, items]) => [uri, (items || []).slice()]);
+  }
+
   get diagnosticsCounts() {
     const counts = { errors: 0, warnings: 0 };
     for (const list of this.diagnostics.values()) for (const diagnostic of list) {
@@ -543,9 +571,28 @@ class SlangBackend {
     if (client) await client.stop();
     this.documents.clear();
     this.diagnostics.clear();
+    this.onDiagnostics?.();
     this.scopeCache.clear();
     this.designDirty = undefined;
   }
 }
 
-module.exports = { SlangBackend, decodeSource, semanticFilelist, resolveElaboratedDefinition, resolveElaboratedParentConnections };
+function extractHoverMarkdown(contents) {
+  if (!contents) return '';
+  if (typeof contents === 'string') return contents.trim();
+  if (Array.isArray(contents)) {
+    return contents.map(extractHoverMarkdown).filter(Boolean).join('\n\n');
+  }
+  if (typeof contents === 'object') {
+    if (typeof contents.language === 'string' && typeof contents.value === 'string') {
+      const value = contents.value.trim();
+      return value ? `\`\`\`${contents.language}\n${value}\n\`\`\`` : '';
+    }
+    if (typeof contents.value === 'string') {
+      return contents.value.trim();
+    }
+  }
+  return '';
+}
+
+module.exports = { SlangBackend, decodeSource, semanticFilelist, resolveElaboratedDefinition, resolveElaboratedParentConnections, extractHoverMarkdown };

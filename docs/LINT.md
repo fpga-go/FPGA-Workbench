@@ -14,6 +14,9 @@ Lint 与工程文件、模块层级位于同一栏。
 没有源码位置的消息保留在检查输出中。
 状态栏只统计已定位的诊断。
 语法着色与检查后端相互独立。
+内置 `slang-server` 实时诊断使用独立诊断集合 `fpga-workbench-slang`。
+该功能默认值为 `off`，独立于外部编译器 Lint 视图。
+可通过 `fpgaWorkbench.diagnostics.slang` 或命令 `FPGA: 切换内置 slang 实时诊断` 开关。
 
 ## 开始使用
 
@@ -73,7 +76,7 @@ VHDL 支持 `.vhd` 和 `.vhdl` 扩展名。
 未标记的 VHDL 使用编译器默认标准或 VHDL 93。
 独立 VHDL 文件没有 XPR 标记，使用相同规则。
 ModelSim 库映射只写入检查临时目录。
-此功能不增加 VHDL 导航或着色。
+VHDL 导航与语法着色由扩展单独提供。
 三个后端均不运行测试平台。
 Vivado xvlog 不调用综合 Lint。
 不同编译器的语言支持和警告规则不同。

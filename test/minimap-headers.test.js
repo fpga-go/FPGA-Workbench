@@ -117,13 +117,14 @@ test('folding markers leave Chinese titles intact and endregion has a strict wor
   for (const language of languages) {
     const rules = foldingRules(language), title = '报文处理：字段😀';
     const lines = expand(snippetFor(language, 'fpga-region'), { 1: title, 0: 'wire payload;' });
-    for (const start of [lines[0], `\t${lines[0]}`, '//#region ' + title]) {
+    for (const start of [lines[0], `\t${lines[0]}`, '//#region ' + title, '// region ' + title]) {
       const match = start.match(rules.start);
       assert(match, `${language}: missing region marker`);
       assert.equal(start.slice(match[0].length).trim(), title, 'Marker regex must not consume the section title');
       assert.equal(rules.end.test(start), false);
     }
     assert.equal(rules.end.test(lines[2]), true);
+    assert.equal(rules.end.test('// endregion'), true);
     assert.equal(rules.start.test(lines[2]), false);
     for (const text of ['// #regional 标题', '// #region_name 标题', '// #endregion_name', '// #endregional',
       '// #Region 标题', 'wire payload; // #region 标题', 'string value = "// #region 标题";']) {
@@ -136,7 +137,7 @@ test('folding markers leave Chinese titles intact and endregion has a strict wor
   }
 });
 
-test('declarative integration ships its snippet source without changing minimap settings or existing bracket pairs', () => {
+test('declarative integration ships snippets and language-scoped minimap comment header defaults', () => {
   const contributions = manifest.contributes.snippets.filter(item => languages.includes(item.language));
   assert.deepEqual(contributions.map(item => item.language).sort(), [...languages].sort());
   const ignore = fs.readFileSync(path.join(root, '.vscodeignore'), 'utf8').split(/\r?\n/);
@@ -149,11 +150,62 @@ test('declarative integration ships its snippet source without changing minimap 
     assert.deepEqual(config.brackets, [['{', '}'], ['[', ']'], ['(', ')'], ['begin', 'end']]);
     assert.deepEqual(config.colorizedBracketPairs, config.brackets);
   }
-  const keys = [];
-  const walk = value => { if (!value || typeof value !== 'object') return;
-    for (const [key, child] of Object.entries(value)) { keys.push(key); walk(child); } };
-  walk(manifest.contributes.configurationDefaults);
-  walk(manifest.contributes.configuration);
-  assert.equal(keys.some(key => /(?:^|\.)minimap(?:\.|$)/i.test(key)), false,
-    'Native minimap visibility and section-header settings must remain under user control');
+  const defaults = manifest.contributes.configurationDefaults;
+  assert.ok(defaults && typeof defaults === 'object');
+  const expectedLangKeys = ['[lpf]', '[pdc]', '[sdc]', '[systemverilog]', '[tcl]', '[verilog]', '[vhdl]', '[xdc]'];
+  assert.deepEqual(Object.keys(defaults).sort(), expectedLangKeys);
+  assert.equal(defaults['editor.minimap.enabled'], undefined, 'Must not modify top-level minimap visibility');
+  const regexSet = new Set();
+  for (const key of expectedLangKeys) {
+    const entry = defaults[key];
+    assert.equal(entry['editor.minimap.showRegionSectionHeaders'], true, key);
+    assert.equal(entry['editor.minimap.showMarkSectionHeaders'], true, key);
+    assert.equal(entry['editor.minimap.sectionHeaderFontSize'], 12, key);
+    assert.equal(typeof entry['editor.minimap.markSectionHeaderRegex'], 'string', key);
+    regexSet.add(entry['editor.minimap.markSectionHeaderRegex']);
+  }
+  assert.equal(regexSet.size, 1, 'All FPGA languages share the same minimap mark regex');
+  const pattern = [...regexSet][0];
+  const execSingle = line => {
+    const re = new RegExp(pattern, 'gdm');
+    return re.exec(line);
+  };
+  assert.equal(execSingle(''), null, 'Regex must never match an empty string');
+  for (const [line, expectedLabel, expectedSep] of [
+    ['// 接收状态机', '接收状态机', undefined],
+    ['  // 1. 时钟与复位', '1. 时钟与复位', undefined],
+    ['// === 报文解析 ===', '报文解析', undefined],
+    ['// MARK: - 发送控制', '发送控制', '-'],
+    ['-- 状态机控制', '状态机控制', undefined],
+    ['# 主时钟约束', '主时钟约束', undefined],
+  ]) {
+    const m = execSingle(line);
+    assert.ok(m, `Expected match for: ${line}`);
+    assert.equal(m.groups.label, expectedLabel, line);
+    assert.equal(m.groups.separator || undefined, expectedSep, line);
+  }
+  for (const line of [
+    '// ---',
+    '// ====',
+    '-- ****',
+    '# ####',
+    '//',
+    '#!/usr/bin/env tclsh',
+    '// #region 分区',
+    '// region 分区',
+    '// #endregion',
+    '// synthesis translate_off',
+    '// synopsys translate_on',
+    '// pkt_rx_dat <= {pkt_tx_dat[23:0],rx_dat};',
+    '// if (rx_vld) begin',
+    '// assign a = b;',
+    "-- sig <= '0';",
+    '-- cnt := cnt + 1',
+  ]) {
+    assert.equal(execSingle(line), null, `Expected rejection for: ${line}`);
+  }
+  const props = manifest.contributes.configuration.properties;
+  assert.equal(props['fpgaWorkbench.minimap.commentHeaders'].default, true);
+  assert.equal(props['fpgaWorkbench.minimap.sectionHeaderFontSize'].default, 12);
+  assert.ok(manifest.contributes.commands.some(c => c.command === 'fpgaWorkbench.toggleMinimapCommentHeaders'));
 });
