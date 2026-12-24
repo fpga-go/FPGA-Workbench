@@ -232,10 +232,27 @@ function harness(t, liveStorage) {
     },
     languages: {
       registerDefinitionProvider: (sel, provider) => {
-        if (sel.scheme !== 'fpga-candidates') { h.definitionSelectors.push(sel); h.definitionProvider = provider; }
+        if (sel?.scheme === 'fpga-candidates') return disposable();
+        if (Array.isArray(sel) && sel.some(s => /\bxdc\b/i.test(s?.pattern || ''))) h.constraintDefinitionProvider = provider;
+        else { h.definitionSelectors.push(sel); h.definitionProvider = provider; }
         return disposable();
       },
-      registerCodeLensProvider: () => disposable(),
+      registerCodeLensProvider: (sel, provider) => {
+        if (sel?.scheme !== 'fpga-candidates') h.portCodeLensProvider = provider;
+        return disposable();
+      },
+      registerHoverProvider: (sel, provider) => {
+        if (Array.isArray(sel) && sel.some(s => /\bxdc\b/i.test(s?.pattern || ''))) h.constraintHoverProvider = provider;
+        else h.hoverProvider = provider;
+        return disposable();
+      },
+      createDiagnosticCollection: name => {
+        const entries = new Map();
+        const col = { ...disposable(), name, entries, set: (u, d) => entries.set(u.toString(), d), clear: () => entries.clear() };
+        h.diagnosticCollections ??= new Map();
+        h.diagnosticCollections.set(name, col);
+        return col;
+      },
       registerReferenceProvider: (sel, provider) => { h.referenceSelectors.push(sel); h.referenceProvider = provider; return disposable(); },
       registerDocumentSymbolProvider: (sel, provider) => {
         h.symbolSelector = sel; h.symbolProvider = provider;

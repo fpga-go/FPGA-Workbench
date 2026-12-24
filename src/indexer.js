@@ -5,6 +5,8 @@ const { parseVhdlFile, vhdlConnectionExpression, matchingBinding, symbolKey: vhd
 const { tokenize, matchingPairs, split, statementEnd } = require('./verilog-tokens');
 const { extractModuleTemplates, formatInstantiation } = require('./instantiation');
 const { selectTopFromModules } = require('./top-scanner');
+const { ConstraintIndex, isConstraintFile, formatConstraintSummary, formatConstraintMarkdown } = require('./constraints');
+const { buildSymbolHover, buildConstraintHover } = require('./hover');
 
 function isVhdlPath(filePath) {
   return /\.(?:vhd|vhdl)$/i.test(filePath);
@@ -1214,4 +1216,22 @@ class HdlIndex {
   }
 }
 
-module.exports = { HdlIndex, connectionExpression, extractModuleTemplates, formatInstantiation };
+HdlIndex.ConstraintIndex = ConstraintIndex;
+HdlIndex.isConstraintFile = isConstraintFile;
+HdlIndex.formatConstraintSummary = formatConstraintSummary;
+HdlIndex.formatConstraintMarkdown = formatConstraintMarkdown;
+HdlIndex.buildSymbolHover = buildSymbolHover;
+HdlIndex.buildConstraintHover = buildConstraintHover;
+
+module.exports = {
+  HdlIndex,
+  connectionExpression,
+  extractModuleTemplates,
+  formatInstantiation,
+  ConstraintIndex,
+  isConstraintFile,
+  formatConstraintSummary,
+  formatConstraintMarkdown,
+  buildSymbolHover,
+  buildConstraintHover
+};
