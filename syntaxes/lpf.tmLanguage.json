@@ -1,0 +1,49 @@
+{
+  "name": "Lattice Preference File",
+  "scopeName": "source.lpf",
+  "patterns": [
+    {
+      "match": "(?:#|//).*",
+      "name": "comment.line.lpf"
+    },
+    {
+      "name": "comment.block.lpf",
+      "begin": "/\\*",
+      "end": "\\*/"
+    },
+    {
+      "name": "string.quoted.double.lpf",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.lpf"
+        }
+      ]
+    },
+    {
+      "match": "(?i)\\b(?:BLOCK|SYSCONFIG|LOCATE|IOBUF|FREQUENCY|MULTICYCLE|MAXDELAY|CLOCK_TO_OUT|INPUT_SETUP|USE|UGROUP|GRP|PROHIBIT|DEFINE|BANK|GSR_NET|USERCODE|RESERVE|PRIORITIZE|PERIOD|OFFSET|COMP|SITE|PORT|ALLPORTS|NET|GROUP|CELL|CLKNET|ASYNCPATHS|RESETPATHS|JTAGPATHS|RD_DURING_WR_PATHS|PATH|FROM|TO|REGION)\\b",
+      "name": "keyword.other.preference.lpf"
+    },
+    {
+      "match": "(?i)\\b(?:IO_TYPE|PULLMODE|SLEWRATE|DRIVE|HYSTERESIS|OPENDRAIN|DIFFRESISTOR|TERMINATION|VREF|MCCLK_FREQ|CONFIG_SECURE|BACKGROUND_RECONFIG)\\b",
+      "name": "entity.other.attribute-name.lpf"
+    },
+    {
+      "match": "(?i)(?<![\\w.])([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:e[+-]?\\d+)?)(?:[ \\t]*(MHz|kHz|GHz|ns|ps))?(?![\\w.])",
+      "captures": {
+        "1": { "name": "constant.numeric.lpf" },
+        "2": { "name": "keyword.other.unit.lpf" }
+      }
+    },
+    {
+      "match": ";",
+      "name": "punctuation.terminator.statement.lpf"
+    },
+    {
+      "match": "[[:alpha:]_][\\w]*",
+      "name": "meta.identifier.lpf"
+    }
+  ]
+}

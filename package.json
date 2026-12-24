@@ -2,7 +2,7 @@
   "name": "fpga-workbench",
   "displayName": "FPGA Workbench · 工程导航",
   "description": "任意目录打开文件夹，选中工程文件，剩下的交给我吧。",
-  "version": "0.2.34",
+  "version": "0.3.0",
   "publisher": "fpga-go",
   "icon": "media/fpga-go-marketplace.png",
   "galleryBanner": {
@@ -22,17 +22,30 @@
     "FPGA",
     "Vivado",
     "Lattice",
+    "Microsemi",
+    "Libero",
     "Verilog",
     "SystemVerilog",
+    "VHDL",
     "XPR",
     "LPF",
-    "LDF"
+    "LDF",
+    "PRJX"
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
     "onLanguage:verilog",
     "onLanguage:systemverilog",
-    "onStartupFinished"
+    "onLanguage:vhdl",
+    "onLanguage:xdc",
+    "onLanguage:sdc",
+    "onLanguage:pdc",
+    "onLanguage:lpf",
+    "onLanguage:tcl",
+    "workspaceContains:**/*.xpr",
+    "workspaceContains:**/*.lpf",
+    "workspaceContains:**/*.ldf",
+    "workspaceContains:**/*.prjx"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
@@ -98,20 +111,26 @@
         "icon": "$(folder-opened)"
       },
       {
-        "command": "fpgaWorkbench.selectProjectType",
-        "title": "选择工程类型：Vivado (Xilinx) / Diamond (Lattice)",
-        "category": "FPGA",
-        "icon": "$(arrow-swap)"
-      },
-      {
         "command": "fpgaWorkbench.selectProject",
-        "title": "选择 FPGA 工程 (.xpr / .lpf / .ldf)",
+        "title": "选择 FPGA 工程",
         "category": "FPGA",
         "icon": "$(folder-opened)"
       },
       {
+        "command": "fpgaWorkbench.openNonProject",
+        "title": "非工程模式：打开源码目录或文件",
+        "category": "FPGA",
+        "icon": "$(folder-library)"
+      },
+      {
+        "command": "fpgaWorkbench.setNonProjectScope",
+        "title": "非工程模式：设置扫描范围",
+        "category": "FPGA",
+        "icon": "$(target)"
+      },
+      {
         "command": "fpgaWorkbench.switchProject",
-        "title": "切换工程 (.xpr / .lpf / .ldf)",
+        "title": "切换工程",
         "category": "FPGA",
         "icon": "$(folder-opened)"
       },
@@ -176,6 +195,26 @@
         "command": "fpgaWorkbench.selectColorScheme",
         "title": "选择语法配色方案",
         "category": "FPGA Workbench"
+      },
+      {
+        "command": "fpgaWorkbench.copyInstantiation",
+        "title": "生成并复制当前模块实例化模板",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.insertInstantiation",
+        "title": "插入工程模块实例化模板",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.configureSlangDiagnostics",
+        "title": "切换内置 slang 实时诊断",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.toggleMinimapCommentHeaders",
+        "title": "切换缩略图注释放大",
+        "category": "FPGA"
       }
     ],
     "viewsContainers": {
@@ -206,18 +245,8 @@
     "viewsWelcome": [
       {
         "view": "fpgaWorkbench.files",
-        "contents": "任意目录打开文件夹，选中工程文件，剩下的交给我吧。\n已支持：Vivado (Xilinx) .xpr · Diamond (Lattice) .lpf / .ldf · Filelist\n[工程类型：Vivado (Xilinx)](command:fpgaWorkbench.selectProjectType)\n[选择工程 (.xpr / All Files)](command:fpgaWorkbench.selectProject)",
-        "when": "!fpgaWorkbench.hasProject && fpgaWorkbench.projectType != 'lattice' && fpgaWorkbench.projectType != 'filelist'"
-      },
-      {
-        "view": "fpgaWorkbench.files",
-        "contents": "任意目录打开文件夹，选中工程文件，剩下的交给我吧。\n已支持：Vivado (Xilinx) .xpr · Diamond (Lattice) .lpf / .ldf · Filelist\n[工程类型：Diamond (Lattice)](command:fpgaWorkbench.selectProjectType)\n[选择工程 (.lpf / .ldf / All Files)](command:fpgaWorkbench.selectProject)",
-        "when": "!fpgaWorkbench.hasProject && fpgaWorkbench.projectType == 'lattice'"
-      },
-      {
-        "view": "fpgaWorkbench.files",
-        "contents": "任意目录打开文件夹，选中工程文件，剩下的交给我吧。\n已支持：Vivado (Xilinx) .xpr · Diamond (Lattice) .lpf / .ldf · Filelist\n[工程类型：Filelist / All Files](command:fpgaWorkbench.selectProjectType)\n[选择工程 (All Files → Filelist)](command:fpgaWorkbench.selectProject)",
-        "when": "!fpgaWorkbench.hasProject && fpgaWorkbench.projectType == 'filelist'"
+        "contents": "任意目录打开文件夹，选中工程文件，或直接打开源码目录。\n支持 Vivado (.xpr) · Diamond (.lpf / .ldf) · Libero (.prjx) · Filelist · 非工程模式\n[选择工程](command:fpgaWorkbench.selectProject)\n[非工程模式（目录 / 源码）](command:fpgaWorkbench.openNonProject)",
+        "when": "!fpgaWorkbench.hasProject"
       }
     ],
     "menus": {
@@ -251,23 +280,33 @@
           "group": "navigation@1"
         },
         {
+          "command": "fpgaWorkbench.openNonProject",
+          "when": "view == fpgaWorkbench.files && !fpgaWorkbench.hasProject",
+          "group": "navigation@2"
+        },
+        {
+          "command": "fpgaWorkbench.openNonProject",
+          "when": "view == fpgaWorkbench.files && fpgaWorkbench.hasProject"
+        },
+        {
           "command": "fpgaWorkbench.switchProject",
           "when": "view == fpgaWorkbench.files && fpgaWorkbench.hasProject",
           "group": "navigation@1"
         },
         {
-          "command": "fpgaWorkbench.closeProject",
-          "when": "view == fpgaWorkbench.files && fpgaWorkbench.hasProject",
-          "group": "navigation@3"
+          "command": "fpgaWorkbench.setNonProjectScope",
+          "when": "view == fpgaWorkbench.files && fpgaWorkbench.loaded && fpgaWorkbench.nonProject",
+          "group": "navigation@2"
         },
         {
           "command": "fpgaWorkbench.refresh",
           "when": "view == fpgaWorkbench.files && fpgaWorkbench.hasProject",
-          "group": "navigation@2"
+          "group": "navigation@3"
         },
         {
-          "command": "fpgaWorkbench.selectProjectType",
-          "when": "view == fpgaWorkbench.files"
+          "command": "fpgaWorkbench.closeProject",
+          "when": "view == fpgaWorkbench.files && fpgaWorkbench.hasProject",
+          "group": "navigation@4"
         },
         {
           "command": "fpgaWorkbench.selectFileset",
@@ -293,6 +332,11 @@
       ],
       "view/item/context": [
         {
+          "command": "fpgaWorkbench.setNonProjectScope",
+          "when": "view == fpgaWorkbench.files && viewItem == fpgaWorkbench.project && fpgaWorkbench.nonProject",
+          "group": "project@0"
+        },
+        {
           "command": "fpgaWorkbench.switchProject",
           "when": "view == fpgaWorkbench.files && viewItem == fpgaWorkbench.project",
           "group": "project@1"
@@ -303,31 +347,53 @@
           "group": "project@2"
         }
       ],
+      "explorer/context": [
+        {
+          "command": "fpgaWorkbench.openNonProject",
+          "when": "explorerResourceIsFolder || resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "navigation@10"
+        }
+      ],
       "editor/context": [
         {
+          "command": "fpgaWorkbench.openNonProject",
+          "when": "!fpgaWorkbench.editorInProject && resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "navigation@15"
+        },
+        {
           "command": "fpgaWorkbench.configureLint",
-          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@14"
         },
         {
           "command": "fpgaWorkbench.runLint",
-          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@13"
         },
         {
           "command": "fpgaWorkbench.peekDefinition",
-          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh)$/",
+          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@10"
         },
         {
           "command": "fpgaWorkbench.gotoDefinition",
-          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh)$/",
+          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@11"
         },
         {
           "command": "fpgaWorkbench.parentConnections",
-          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh)$/",
+          "when": "fpgaWorkbench.loaded && resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@12"
+        },
+        {
+          "command": "fpgaWorkbench.copyInstantiation",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "fpgaWorkbench.instantiation@1"
+        },
+        {
+          "command": "fpgaWorkbench.insertInstantiation",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "fpgaWorkbench.instantiation@2"
         }
       ]
     },
@@ -353,6 +419,76 @@
           "SystemVerilog"
         ],
         "configuration": "language-configuration.json"
+      },
+      {
+        "id": "vhdl",
+        "extensions": [
+          ".vhd",
+          ".vhdl"
+        ],
+        "aliases": [
+          "VHDL",
+          "vhdl"
+        ],
+        "configuration": "vhdl-language-configuration.json"
+      },
+      {
+        "id": "tcl",
+        "extensions": [
+          ".tcl"
+        ],
+        "aliases": [
+          "Tcl",
+          "tcl"
+        ],
+        "configuration": "tcl-language-configuration.json"
+      },
+      {
+        "id": "xdc",
+        "extensions": [
+          ".xdc"
+        ],
+        "aliases": [
+          "Xilinx Design Constraints",
+          "xdc"
+        ],
+        "configuration": "tcl-language-configuration.json"
+      },
+      {
+        "id": "sdc",
+        "extensions": [
+          ".sdc",
+          ".fdc",
+          ".ndc"
+        ],
+        "aliases": [
+          "Synopsys Design Constraints",
+          "sdc"
+        ],
+        "configuration": "tcl-language-configuration.json"
+      },
+      {
+        "id": "pdc",
+        "extensions": [
+          ".pdc"
+        ],
+        "aliases": [
+          "Physical Design Constraints",
+          "pdc"
+        ],
+        "configuration": "tcl-language-configuration.json"
+      },
+      {
+        "id": "lpf",
+        "extensions": [
+          ".lpf",
+          ".prf"
+        ],
+        "aliases": [
+          "Lattice Preferences",
+          "lpf"
+        ],
+        "configuration": "lpf-language-configuration.json"
       }
     ],
     "grammars": [
@@ -391,26 +527,41 @@
           "storage.type.userdefined",
           "variable.other.constant"
         ]
+      },
+      {
+        "language": "tcl",
+        "scopeName": "source.tcl",
+        "path": "syntaxes/tcl.tmLanguage.json"
+      },
+      {
+        "language": "xdc",
+        "scopeName": "source.xdc",
+        "path": "syntaxes/xdc.tmLanguage.json"
+      },
+      {
+        "language": "sdc",
+        "scopeName": "source.sdc",
+        "path": "syntaxes/sdc.tmLanguage.json"
+      },
+      {
+        "language": "pdc",
+        "scopeName": "source.pdc",
+        "path": "syntaxes/pdc.tmLanguage.json"
+      },
+      {
+        "language": "lpf",
+        "scopeName": "source.lpf",
+        "path": "syntaxes/lpf.tmLanguage.json"
+      },
+      {
+        "language": "vhdl",
+        "scopeName": "source.vhdl",
+        "path": "syntaxes/vhdl.tmLanguage.json"
       }
     ],
     "configuration": {
       "title": "FPGA Workbench",
       "properties": {
-        "fpgaWorkbench.projectType": {
-          "type": "string",
-          "enum": [
-            "vivado",
-            "lattice",
-            "filelist"
-          ],
-          "enumDescriptions": [
-            "Vivado (Xilinx) 工程 (.xpr)",
-            "Diamond (Lattice) 工程 (.lpf / .ldf)",
-            "Filelist / All Files（未知类型按 Filelist 解析）"
-          ],
-          "default": "vivado",
-          "description": "工程类型选择开关：Vivado (Xilinx) 工程、Diamond (Lattice) 工程或 Filelist。"
-        },
         "fpgaWorkbench.highlighting.mode": {
           "type": "string",
           "enum": [
@@ -645,7 +796,123 @@
           ],
           "default": "native",
           "description": "导航候选显示方式。修改后下次查询生效。"
+        },
+        "fpgaWorkbench.instantiation.portComments": {
+          "type": "boolean",
+          "default": true,
+          "description": "在实例化模板中显示端口方向和类型注释。"
+        },
+        "fpgaWorkbench.nonProject.maxDepth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32,
+          "default": 10,
+          "description": "非工程模式最大递归子目录深度（0 仅扫描当前目录）。"
+        },
+        "fpgaWorkbench.nonProject.maxFiles": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50000,
+          "default": 5000,
+          "description": "非工程模式最多索引的源码与约束文件数。"
+        },
+        "fpgaWorkbench.nonProject.excludeDirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "非工程模式额外排除的目录名或相对路径，例如 backup、sim/wave。"
+        },
+        "fpgaWorkbench.hover.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "在 HDL 与约束文件中显示悬停信息。"
+        },
+        "fpgaWorkbench.constraints.portCodeLens": {
+          "type": "boolean",
+          "default": false,
+          "description": "在顶层模块端口上方显示管脚与时钟约束摘要。"
+        },
+        "fpgaWorkbench.diagnostics.slang": {
+          "type": "string",
+          "enum": [
+            "off",
+            "errors",
+            "all"
+          ],
+          "enumDescriptions": [
+            "关闭内置 slang 实时诊断。",
+            "仅显示错误级诊断。",
+            "显示错误、警告和其他诊断。"
+          ],
+          "default": "off",
+          "description": "控制内置 slang 语义诊断是否输出到问题面板。"
+        },
+        "fpgaWorkbench.minimap.commentHeaders": {
+          "type": "boolean",
+          "scope": "window",
+          "default": true,
+          "description": "在右侧缩略图中放大显示独立注释标题。"
+        },
+        "fpgaWorkbench.minimap.sectionHeaderFontSize": {
+          "type": "integer",
+          "scope": "window",
+          "minimum": 8,
+          "maximum": 24,
+          "default": 12,
+          "description": "右侧缩略图注释标题字号。"
         }
+      }
+    },
+    "configurationDefaults": {
+      "[verilog]": {
+        "editor.minimap.showRegionSectionHeaders": true,
+        "editor.minimap.showMarkSectionHeaders": true,
+        "editor.minimap.sectionHeaderFontSize": 12,
+        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+      },
+      "[systemverilog]": {
+        "editor.minimap.showRegionSectionHeaders": true,
+        "editor.minimap.showMarkSectionHeaders": true,
+        "editor.minimap.sectionHeaderFontSize": 12,
+        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+      },
+      "[vhdl]": {
+        "editor.minimap.showRegionSectionHeaders": true,
+        "editor.minimap.showMarkSectionHeaders": true,
+        "editor.minimap.sectionHeaderFontSize": 12,
+        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+      },
+      "[xdc]": {
+        "editor.minimap.showRegionSectionHeaders": true,
+        "editor.minimap.showMarkSectionHeaders": true,
+        "editor.minimap.sectionHeaderFontSize": 12,
+        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+      },
+      "[sdc]": {
+        "editor.minimap.showRegionSectionHeaders": true,
+        "editor.minimap.showMarkSectionHeaders": true,
+        "editor.minimap.sectionHeaderFontSize": 12,
+        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+      },
+      "[pdc]": {
+        "editor.minimap.showRegionSectionHeaders": true,
+        "editor.minimap.showMarkSectionHeaders": true,
+        "editor.minimap.sectionHeaderFontSize": 12,
+        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+      },
+      "[lpf]": {
+        "editor.minimap.showRegionSectionHeaders": true,
+        "editor.minimap.showMarkSectionHeaders": true,
+        "editor.minimap.sectionHeaderFontSize": 12,
+        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+      },
+      "[tcl]": {
+        "editor.minimap.showRegionSectionHeaders": true,
+        "editor.minimap.showMarkSectionHeaders": true,
+        "editor.minimap.sectionHeaderFontSize": 12,
+        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
       }
     },
     "snippets": [
@@ -667,7 +934,7 @@
     "url": "https://github.com/fpga-go/FPGA-Workbench.git",
     "type": "git"
   },
-  "homepage": "https://github.com/fpga-go/FPGA-Workbench/tree/develop#readme",
+  "homepage": "https://github.com/fpga-go/FPGA-Workbench#readme",
   "bugs": {
     "url": "https://github.com/fpga-go/FPGA-Workbench/issues"
   }

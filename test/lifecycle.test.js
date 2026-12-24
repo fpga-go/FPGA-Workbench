@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { pathToFileURL } = require('node:url');
-const { HdlIndex } = require('../src/indexer');
+const indexer = require('../src/indexer');
 
 const extensionSource = fs.readFileSync(path.join(__dirname, '../src/extension.js'), 'utf8');
 const timeout = { timeout: 4000 };
@@ -31,7 +31,7 @@ function harness(t) {
   const h = {
     state: new Map(), contexts: new Map(), commands: new Map(), watchers: [], timers: new Map(),
     loadCalls: [], starts: [], backendEvents: [], logs: [], errors: [], timerId: 0, filelistCalls: [], executions: [],
-    symbolRegistrations: [], symbolEvents: [], lintEvents: [],
+    symbolRegistrations: [], symbolEvents: [], lintEvents: [], reveals: [], backendChanges: [],
   };
   const disposable = () => ({ disposed: false, dispose() { this.disposed = true; } });
   const uri = file => ({ scheme: 'file', fsPath: path.resolve(file), toString() { return pathToFileURL(this.fsPath).href; } });
@@ -57,10 +57,12 @@ function harness(t) {
   h.parentConnections = async () => [];
   h.reference = async () => [];
   h.hierarchy = async () => [];
+  h.instancePaths = async () => [];
 
   class Backend {
     constructor() { this.running = false; this.status = 'idle'; this.diagnosticsCounts = { errors: 0, warnings: 0 }; }
     async start(options) {
+      h.lastStartOptions = options;
       h.starts.push(options.project.name);
       h.backendEvents.push(`start:${options.project.name}`);
       this.onChange = options.onChange;
@@ -74,12 +76,13 @@ function harness(t) {
     parentConnections(...args) { return h.parentConnections(...args); }
     references(...args) { return h.reference(...args); }
     hierarchy(...args) { return h.hierarchy(...args); }
-    async changed() {}
+    instancePaths(...args) { return h.instancePaths(...args); }
+    async changed(...args) { h.backendChanges.push(args); }
     async showHierarchy() {}
   }
 
   const workspaceRoot = uri(path.resolve('synthetic-lifecycle', 'workspace'));
-  const events = Object.fromEntries(['change', 'open', 'close', 'configuration', 'folders', 'activeEditor'].map(name => [name, new Emitter()]));
+  const events = Object.fromEntries(['change', 'open', 'close', 'configuration', 'folders', 'activeEditor', 'selection', 'hierVisibility'].map(name => [name, new Emitter()]));
   const vscode = {
     Uri: { file: uri, parse: value => {const parsed=new URL(value); return {scheme:parsed.protocol.slice(0,-1), path:parsed.pathname, toString:()=>value};} }, EventEmitter: Emitter,
     TreeItem: class { constructor(label, collapsibleState) { this.label = label; this.collapsibleState = collapsibleState; } },
@@ -100,9 +103,22 @@ function harness(t) {
     TreeItemCollapsibleState: { None: 0, Collapsed: 1 }, StatusBarAlignment: { Left: 1 },
     window: {
       onDidChangeActiveTextEditor: events.activeEditor.event,
+      onDidChangeTextEditorSelection: events.selection.event,
       createOutputChannel: () => ({ ...disposable(), appendLine: line => h.logs.push(line), show() {} }),
       createStatusBarItem: () => ({ ...disposable(), show() {} }),
-      createTreeView: () => disposable(),
+      createTreeView: (id, options) => {
+        const view = {
+          ...disposable(), id, options, visible: true, selection: [],
+          onDidChangeVisibility: events.hierVisibility.event,
+          reveal: async (item, revealOptions) => {
+            if (revealOptions?.select !== false) view.selection = [item];
+            h.reveals.push({ item, options: revealOptions });
+          },
+        };
+        if (id === 'fpgaWorkbench.hierarchy') h.hierView = view;
+        else if (id === 'fpgaWorkbench.files') h.fileView = view;
+        return view;
+      },
       withProgress: async (_options, action) => action(),
       showOpenDialog: (...args) => h.openDialog(...args),
       showQuickPick: async () => undefined,
@@ -132,8 +148,29 @@ function harness(t) {
       fs: { writeFile: async () => { throw new Error('Lifecycle tests must not write project files.'); } },
     },
     languages: {
-      registerDefinitionProvider: (selector, provider) => {if(selector.scheme==='fpga-candidates')h.candidateDefinitionProvider=provider;else h.definitionProvider = provider; return disposable(); },
-      registerCodeLensProvider: (_selector,provider) => {h.candidateLensProvider=provider;return disposable();},
+      registerDefinitionProvider: (selector, provider) => {
+        if (selector?.scheme === 'fpga-candidates') h.candidateDefinitionProvider = provider;
+        else if (Array.isArray(selector) && selector.some(s => /\bxdc\b/i.test(s?.pattern || ''))) h.constraintDefinitionProvider = provider;
+        else h.definitionProvider = provider;
+        return disposable();
+      },
+      registerCodeLensProvider: (selector, provider) => {
+        if (selector?.scheme === 'fpga-candidates') h.candidateLensProvider = provider;
+        else h.portCodeLensProvider = provider;
+        return disposable();
+      },
+      registerHoverProvider: (selector, provider) => {
+        if (Array.isArray(selector) && selector.some(s => /\bxdc\b/i.test(s?.pattern || ''))) h.constraintHoverProvider = provider;
+        else h.hoverProvider = provider;
+        return disposable();
+      },
+      createDiagnosticCollection: name => {
+        const entries = new Map();
+        const col = { ...disposable(), name, entries, set: (u, d) => entries.set(u.toString(), d), clear: () => entries.clear() };
+        h.diagnosticCollections ??= new Map();
+        h.diagnosticCollections.set(name, col);
+        return col;
+      },
       registerReferenceProvider: (_selector, provider) => { h.referenceProvider = provider; return disposable(); },
       registerDocumentSymbolProvider: (selector, provider) => {
         h.symbolSelector = selector; h.symbolProvider = provider;
@@ -166,7 +203,10 @@ function harness(t) {
     vscode, 'node:path': path, 'node:fs/promises': { access: async () => {} },
     './xpr': { loadProject: async (...args) => { h.loadCalls.push(args[0]); return h.load(...args); }, filelist: (...args) => {h.filelistCalls.push(args); return '// synthetic filelist\n';} },
     './candidates': require('../src/candidates'),
-    './indexer': { HdlIndex }, './slang': { SlangBackend: Backend }, './encoding': { readSource: (...args) => h.read(...args) },
+    './indexer': { ...indexer, extractModuleTemplates(file, source) {
+      h.templateFiles?.push(file);
+      return indexer.extractModuleTemplates(file, source);
+    } }, './slang': { SlangBackend: Backend }, './encoding': { readSource: (...args) => h.read(...args) },
     './project-tree': require('../src/project-tree'),
     './highlighting': { HdlHighlighter: class { dispose() {} } },
     './lint-view': { LintView: class {
@@ -218,6 +258,203 @@ function assertClosed(h) {
   assert.equal(h.contexts.get('fpgaWorkbench.hasProject'), false);
   for (const name of ['project', 'fileset', 'top']) assert.equal(h.state.has(name), false, `${name} must not be restored`);
 }
+
+function templateDocument(h, file, text) {
+  const document = {
+    uri: h.vscode.Uri.file(file), getText: () => text,
+    offsetAt: position => h.app.offset(document.getText(), position)
+  };
+  h.vscode.workspace.textDocuments.push(document);
+  return document;
+}
+
+test('copy instantiation selects the entity under the cursor in interleaved architectures and honors a different explorer file', timeout, async t => {
+  const h = harness(t);
+  const { contributes } = require('../package.json');
+  for (const name of ['fpgaWorkbench.copyInstantiation', 'fpgaWorkbench.insertInstantiation']) {
+    assert.equal(typeof h.commands.get(name), 'function');
+    assert.ok(contributes.commands.some(item => item.command === name));
+    const item = contributes.menus['editor/context'].find(entry => entry.command === name);
+    assert.ok(item);
+    assert.doesNotMatch(item.when, /fpgaWorkbench\.(loaded|hasProject)/);
+    const pattern = item.when.match(/resourceExtname\s*=~\s*\/(.+?)\/([a-z]*)/);
+    assert.ok(pattern);
+    const allowed = new RegExp(pattern[1], pattern[2]);
+    for (const extension of ['.v', '.sv', '.vh', '.svh', '.vhd', '.vhdl', '.VHD']) assert.ok(allowed.test(extension));
+    assert.equal(allowed.test('.txt'), false);
+  }
+  const comments = contributes.configuration.properties['fpgaWorkbench.instantiation.portComments'];
+  assert.equal(comments.type, 'boolean');
+  assert.equal(comments.default, true);
+  const copy = h.commands.get('fpgaWorkbench.copyInstantiation');
+  const writes = [];
+  h.vscode.env = { clipboard: { writeText: async code => writes.push(code) } };
+  const text = [
+    'entity Lane is port (a : in bit); end Lane;',
+    'entity Gate is port (z : out bit); end Gate;',
+    'architecture rtl of laNE is begin end rtl;',
+    'package misc is end package;',
+    'architecture rtl of GATE is begin end rtl;'
+  ].join('\n');
+  const document = templateDocument(h, 'unit.vhdl', text);
+  const editor = { document, selection: {} };
+  h.vscode.window.activeTextEditor = editor;
+  for (const [word, name] of [['a : in','Lane'], ['z : out','Gate'], ['of laNE','Lane'], ['of GATE','Gate']]) {
+    editor.selection.active = h.app.position(text, text.indexOf(word));
+    assert.match(await copy(), new RegExp('entity work\\.' + name + '\\b'));
+    assert.equal(writes.at(-1).includes('${1:'), false);
+  }
+  editor.selection.active = h.app.position(text, text.indexOf('misc'));
+  let labels;
+  h.vscode.window.showQuickPick = async choices => { labels = Array.from(choices, c => c.label); };
+  assert.equal(await copy(), undefined);
+  assert.deepEqual(labels, ['Lane', 'Gate']);
+  assert.equal(writes.length, 4);
+  const other = templateDocument(h, 'elsewhere/unit.sv', 'module local_gate(input wire fresh_port); endmodule');
+  h.read = async () => { throw new Error('Open source must use editor text'); };
+  const copied = await copy({resourceUri:other.uri});
+  assert.match(copied, /local_gate\s+u_local_gate/);
+  assert.match(copied, /\.fresh_port/);
+  assert.match(copied, /\/\/\s*input\s+wire/);
+  assert.equal(writes.at(-1), copied);
+  assert.deepEqual(h.errors, []);
+});
+
+test('copy supports unopened files and returns plain text when clipboard APIs are absent', timeout, async t => {
+  const h = harness(t);
+  const copy = h.commands.get('fpgaWorkbench.copyInstantiation');
+  assert.equal(await copy(), undefined);
+  assert.match(h.logs.at(-1), /请先打开/);
+  const file = h.vscode.Uri.file('source.sv');
+  h.app.config = () => ({ get: (name, fallback) => name === 'sourceEncoding' ? 'gbk' : name === 'instantiation.portComments' ? false : fallback });
+  h.read = async (filePath, encoding) => {
+    assert.equal(filePath, file.fsPath);
+    assert.equal(encoding, 'gbk');
+    return 'module part(input clk); endmodule';
+  };
+  const result = await copy(file);
+  assert.match(result, /part\s+u_part/);
+  assert.doesNotMatch(result, /\/\/|\$\{1:/);
+  assert.ok(!h.logs.some(line => line.includes('已复制')));
+  h.read = async () => 'package other; endpackage';
+  assert.equal(await copy(file), undefined);
+  assert.match(h.logs.at(-1), /未找到/);
+  assert.deepEqual(h.errors, []);
+});
+
+test('standalone insert distinguishes case-sensitive modules and same-name files, uses latest source and editor indentation', timeout, async t => {
+  const h = harness(t);
+  const a = templateDocument(h, 'a/unit.sv', 'module leaf(input a); endmodule\nmodule Leaf(input z); endmodule');
+  const b = templateDocument(h, 'b/unit.sv', 'module leaf(input old_port); endmodule');
+  const target = templateDocument(h, 'Untitled-1', '    ');
+  target.uri.scheme = 'untitled';
+  target.languageId = 'vhdl';
+  const snippets = [];
+  const editor = {document:target, options:{insertSpaces:false}, insertSnippet:async snippet => { snippets.push(snippet.value); return true; }};
+  h.vscode.window.activeTextEditor = editor;
+  h.vscode.SnippetString = class { constructor(value) { this.value = value; } };
+  h.vscode.window.showQuickPick = async choices => {
+    assert.deepEqual(Array.from(choices, c => c.label), ['leaf', 'Leaf', 'leaf']);
+    assert.equal(choices[0].description, choices[2].description);
+    assert.notEqual(choices[0].detail, choices[2].detail);
+    b.getText = () => 'module leaf(input new_port); endmodule';
+    return choices.find(c => c.mod.path === b.uri.fsPath);
+  };
+  const insert = h.commands.get('fpgaWorkbench.insertInstantiation');
+  const code = await insert();
+  assert.equal(code, snippets[0]);
+  assert.match(code, /\$\{1:u_leaf\}\s*:\s*component leaf/);
+  assert.match(code, /^\t+new_port\s*=>/m);
+  assert.doesNotMatch(code, /old_port/);
+  delete h.vscode.SnippetString;
+  editor.options = {insertSpaces:true, tabSize:2};
+  h.vscode.window.showQuickPick = async choices => choices.find(c => c.mod.path === a.uri.fsPath && c.label === 'Leaf');
+  const plain = await insert();
+  assert.match(plain, /u_Leaf\s*:\s*component Leaf/);
+  assert.match(plain, /^ {4}z\s*=>/m);
+  assert.doesNotMatch(plain, /\$\{1:/);
+  assert.equal(snippets.length, 1);
+  const start = {line:0, character:4};
+  editor.selection = {active:start, start, isEmpty:true};
+  const selected = {start:{line:1, character:2}, end:{line:1, character:3}, isEmpty:false};
+  editor.selections = [editor.selection, selected];
+  target.lineAt = line => ({text:line === 0 ? '    ' : '  x'});
+  const edits = [];
+  editor.edit = async callback => {
+    callback({
+      insert: (where, value) => edits.push({where, value}),
+      replace: (where, value) => edits.push({where, value})
+    });
+    return true;
+  };
+  assert.equal(await insert(), plain);
+  assert.deepEqual(edits, [
+    {where:start, value:plain.replace(/\n/g, '\n    ')},
+    {where:selected, value:plain.replace(/\n/g, '\n  ')}
+  ]);
+  editor.edit = async () => false;
+  assert.equal(await insert(), undefined);
+  assert.deepEqual(h.errors, []);
+});
+
+test('project insert flushes dirty declarations, skips orphan architectures and extracts only the selected project file', timeout, async t => {
+  const h = harness(t);
+  const other = h.source('library');
+  const orphan = path.resolve('synthetic-lifecycle', 'other_arch.vhd');
+  h.load = async file => {
+    const project = h.makeProject(file);
+    project.sourceFiles.push(other, orphan);
+    return project;
+  };
+  const diskRead = h.read;
+  h.read = async file => file === orphan ? 'architecture rtl of missing is begin end rtl;' : diskRead(file);
+  await h.app.selectProject(h.xpr('A'));
+  const document = templateDocument(h, h.source('A'), 'module edited(input wire fresh); endmodule');
+  h.events.change.fire({document});
+  h.vscode.window.activeTextEditor = { document };
+  h.read = async () => { throw new Error('Project index must reuse cached source'); };
+  h.templateFiles = [];
+  h.vscode.window.showQuickPick = async choices => {
+    assert.deepEqual(Array.from(choices, c => c.label).sort(), ['edited', 'library_top']);
+    return choices.find(c => c.label === 'edited');
+  };
+  const code = await h.commands.get('fpgaWorkbench.insertInstantiation')();
+  assert.match(code, /edited\s+u_edited/);
+  assert.match(code, /\.fresh/);
+  assert.deepEqual(h.templateFiles, [document.uri.fsPath]);
+  const external = templateDocument(h, 'other/part.vhd', 'entity Part is port (data_i : in bit); end;');
+  h.templateFiles.length = 0;
+  h.vscode.window.showQuickPick = async choices => {
+    assert.deepEqual(Array.from(choices, c => c.label).sort(), ['Part', 'edited', 'library_top']);
+    return choices.find(c => c.label === 'library_top');
+  };
+  const cached = await h.commands.get('fpgaWorkbench.insertInstantiation')();
+  assert.match(cached, /library_top\s+u_library_top/);
+  assert.deepEqual(h.templateFiles, [external.uri.fsPath, other]);
+  assert.deepEqual(h.errors, []);
+});
+
+test('insert handles missing candidates, cancelled selection and editor changes without edits', timeout, async t => {
+  const h = harness(t);
+  const insert = h.commands.get('fpgaWorkbench.insertInstantiation');
+  assert.equal(await insert(), undefined);
+  assert.match(h.logs.at(-1), /目标 HDL/);
+  const document = templateDocument(h, 'target.v', '');
+  let edits = 0;
+  h.vscode.SnippetString = class {};
+  h.vscode.window.activeTextEditor = { document, insertSnippet: async () => { edits++; } };
+  assert.equal(await insert(), undefined);
+  assert.match(h.logs.at(-1), /未找到可实例化/);
+  document.getText = () => 'module part; endmodule';
+  assert.equal(await insert(), undefined);
+  h.vscode.window.showQuickPick = async choices => {
+    h.vscode.window.activeTextEditor = undefined;
+    return choices[0];
+  };
+  assert.equal(await insert(), undefined);
+  assert.equal(edits, 0);
+  assert.deepEqual(h.errors, []);
+});
 
 test('document symbols supply complete independent module ranges and name selections for native Sticky Scroll', timeout, async t => {
   const h = harness(t);
@@ -1120,19 +1357,289 @@ test('summary parameters include named instance overrides and keep native mode a
   const manifest=require('../package.json');assert.equal(manifest.contributes.configuration.properties['fpgaWorkbench.navigation.candidateList'].default,'native');
 });
 
-test('project type switch toggles between Vivado (Xilinx) and Diamond (Lattice) and updates picker filter priority', timeout, async t => {
-  const h=harness(t);
-  assert.equal(h.contexts.get('fpgaWorkbench.projectType'),'vivado');
+test('single-step adaptive project picker accepts .xpr, .lpf, .ldf and arbitrary filelists without type pre-selection', timeout, async t => {
+  const manifest = require('../package.json');
+  assert.ok(!manifest.activationEvents.includes('onStartupFinished'), 'extension must not activate eagerly on unrelated workspaces');
+  assert.ok(!manifest.contributes.commands.some(cmd => cmd.command === 'fpgaWorkbench.selectProjectType'));
+  assert.equal(manifest.contributes.configuration.properties['fpgaWorkbench.projectType'], undefined);
+  assert.equal(manifest.contributes.viewsWelcome.length, 1);
+  assert.equal(manifest.contributes.viewsWelcome[0].when, '!fpgaWorkbench.hasProject');
+
+  const h = harness(t);
+  assert.equal(h.commands.has('fpgaWorkbench.selectProjectType'), false);
   let dialogOptions;
-  h.openDialog=async options=>{dialogOptions=options;return undefined;};
+  const chosenLpf = path.resolve('synthetic-lifecycle', 'lat', 'top.lpf');
+  h.load = async file => ({
+    path: file, root: path.dirname(file), name: path.basename(file, path.extname(file)),
+    projectType: file.endsWith('.lpf') ? 'lattice' : 'vivado',
+    top: 'lat_top', warnings: [], sourceFiles: [h.source('A')], includeDirs: [], defines: [],
+    filesets: [{ name: 'impl1', type: 'DesignSrcs' }],
+    files: [{ path: h.source('A'), fileset: 'impl1', exists: true, enabled: true }],
+  });
+  h.openDialog = async options => { dialogOptions = options; return [h.vscode.Uri.file(chosenLpf)]; };
   await h.app.selectProject();
-  assert.match(dialogOptions.title,/Vivado \(Xilinx\)/);
-  assert.equal(Object.keys(dialogOptions.filters)[0],'Vivado (Xilinx) 工程');
-  h.vscode.window.showQuickPick=async items=>items.find(item=>item.value==='lattice');
-  await h.commands.get('fpgaWorkbench.selectProjectType')();
-  assert.equal(h.contexts.get('fpgaWorkbench.projectType'),'lattice');
-  assert.equal(h.state.get('projectType'),'lattice');
-  await h.app.selectProject();
-  assert.match(dialogOptions.title,/Diamond \(Lattice\)/);
-  assert.equal(Object.keys(dialogOptions.filters)[0],'Diamond (Lattice) 工程');
+  const filterEntries = Object.entries(dialogOptions.filters);
+  assert.deepEqual(Array.from(filterEntries[0][1]), ['xpr', 'lpf', 'ldf', 'prjx', 'f']);
+  assert.ok(filterEntries.some(([, exts]) => Array.from(exts).includes('*')));
+  assert.equal(h.app.project.path, chosenLpf);
+  assert.equal(h.app.project.projectType, 'lattice');
+  assert.equal(h.lastStartOptions.texts?.size, 1, 'decoded source texts are passed to backend without duplicate disk I/O');
+});
+
+test('saving a member HDL file updates backend incrementally without restarting slang-server while config edits reload', timeout, async t => {
+  const h = harness(t);
+  await h.app.selectProject(h.xpr('A'));
+  assert.equal(h.starts.length, 1);
+  const watcher = h.liveWatchers()[0];
+  assert.ok(watcher);
+  const sourceUri = h.vscode.Uri.file(h.source('A'));
+  const xprUri = h.vscode.Uri.file(h.xpr('A'));
+  const revBefore = h.app.sourceRevision;
+  watcher.change.fire(sourceUri);
+  assert.ok(h.app.sourceRevision > revBefore);
+  assert.equal(h.backendChanges.length, 1);
+  assert.equal(h.backendChanges[0][1], 2);
+  assert.equal(h.app.refreshTimer, undefined, 'saving an HDL member file must not schedule a full project restart');
+  assert.equal(h.starts.length, 1);
+
+  watcher.change.fire(xprUri);
+  assert.notEqual(h.app.refreshTimer, undefined, 'modifying the project file schedules a full project reload');
+});
+
+test('selecting an instantiated module in editor reveals and highlights the corresponding node in hierarchy view for builtin and semantic modes', timeout, async t => {
+  const h = harness(t);
+  reverseNavigationFixture(h);
+  await h.app.selectProject(h.xpr('A'));
+  const getParent = h.hierView.options.treeDataProvider.getParent;
+  assert.equal(typeof getParent, 'function');
+
+  const flushSelectionTimer = async () => {
+    for (const [id, entry] of [...h.timers.entries()]) {
+      if (entry.delay === 80) { h.timers.delete(id); entry.callback(); }
+    }
+    await new Promise(resolve => setImmediate(resolve));
+  };
+
+  // 1. Builtin mode: selecting second(.clk(other_clk)) in A_top reveals 'second : child' with select:true, focus:false
+  h.app.backend.running = false;
+  h.reveals.length = 0;
+  h.hierView.selection = [];
+  const topDoc = h.document('A');
+  const topText = topDoc.getText();
+  const secondOffset = topText.indexOf('second(.clk');
+  const secondPos = h.app.position(topText, secondOffset);
+  const editor = { document: topDoc, selection: { active: secondPos, anchor: secondPos, start: secondPos, end: secondPos } };
+  h.vscode.window.activeTextEditor = editor;
+  h.events.selection.fire({ textEditor: editor });
+  await flushSelectionTimer();
+
+  assert.equal(h.reveals.length, 1);
+  assert.equal(h.reveals[0].item.label, 'second : child');
+  assert.deepEqual({ ...h.reveals[0].options }, { select: true, focus: false, expand: false });
+  assert.equal(getParent(h.reveals[0].item).label, 'A_top');
+  assert.equal(getParent(getParent(h.reveals[0].item)), undefined);
+
+  // Jumping into child.v keeps 'second : child' selected rather than jumping back to 'first : child'
+  const childDoc = h.document('child');
+  const childPos = h.app.position(childDoc.getText(), childDoc.getText().indexOf('child'));
+  const childEditor = { document: childDoc, selection: { active: childPos, anchor: childPos } };
+  h.vscode.window.activeTextEditor = childEditor;
+  h.events.activeEditor.fire(childEditor);
+  await flushSelectionTimer();
+  assert.equal(h.hierView.selection[0].label, 'second : child');
+
+  // Hidden hierarchy view never calls reveal until made visible again
+  h.hierView.visible = false;
+  h.reveals.length = 0;
+  const firstPos = h.app.position(topText, topText.indexOf('first(.clk'));
+  editor.selection = { active: firstPos, anchor: firstPos };
+  h.vscode.window.activeTextEditor = editor;
+  h.events.selection.fire({ textEditor: editor });
+  await flushSelectionTimer();
+  assert.equal(h.reveals.length, 0, 'hidden TreeView must not force sidebar open');
+
+  h.hierView.visible = true;
+  h.events.hierVisibility.fire({ visible: true });
+  await flushSelectionTimer();
+  assert.equal(h.reveals.length, 1);
+  assert.equal(h.reveals[0].item.label, 'first : child');
+
+  // 2. Semantic (slang) mode: walks nested generate/scope instance path and highlights exact instance
+  h.app.backend.running = true;
+  h.app.fireTreeChange();
+  h.instancePaths = async modName => modName === 'child' ? ['A_top.gen_blk[0].first', 'A_top.gen_blk[0].second'] : ['A_top'];
+  h.hierarchy = async scope => {
+    if (scope === '') return [{ kind: 'Instance', instName: 'A_top', declName: 'A_top' }];
+    if (scope === 'A_top') return [{ kind: 'GenerateBlockArray', instName: 'gen_blk', declName: 'gen_blk' }];
+    if (scope === 'A_top.gen_blk') return [{ kind: 'GenerateBlock', instName: '[0]', declName: 'gen_blk' }];
+    if (scope === 'A_top.gen_blk[0]') return [
+      { kind: 'Instance', instName: 'first', declName: 'child', hasChildren: false },
+      { kind: 'Instance', instName: 'second', declName: 'child', hasChildren: false },
+    ];
+    return [];
+  };
+  h.reveals.length = 0;
+  h.hierView.selection = [];
+  editor.selection = { active: secondPos, anchor: secondPos };
+  h.events.selection.fire({ textEditor: editor });
+  await flushSelectionTimer();
+
+  assert.equal(h.reveals.length, 1);
+  assert.equal(h.reveals[0].item.hierPath, 'A_top.gen_blk[0].second');
+  assert.deepEqual({ ...h.reveals[0].options }, { select: true, focus: false, expand: false });
+  assert.equal(getParent(h.reveals[0].item).hierPath, 'A_top.gen_blk[0]');
+  assert.equal(getParent(getParent(h.reveals[0].item)).hierPath, 'A_top.gen_blk');
+  assert.equal(getParent(getParent(getParent(h.reveals[0].item))).hierPath, 'A_top');
+});
+
+test('position and offset match reference semantics with cached lineStarts cleared on closeProject', timeout, async t => {
+  const h = harness(t);
+  const legacyPosition = (text, off) => {
+    const before = text.slice(0, off);
+    const line = before.split('\n').length - 1;
+    return { line, character: off - (before.lastIndexOf('\n') + 1) };
+  };
+  const legacyOffset = (text, pos) => {
+    let off = 0;
+    for (let line = 0; line < pos.line; line++) {
+      const end = text.indexOf('\n', off);
+      if (end < 0) return text.length;
+      off = end + 1;
+    }
+    return Math.min(text.length, off + pos.character);
+  };
+
+  const samples = [
+    '',
+    'single line',
+    'a\nb\nc',
+    'a\r\nb\r\nc\r\n',
+    'trailing\n',
+    '\n\n\n',
+  ];
+  for (const text of samples) {
+    for (let off = 0; off <= text.length; off++) {
+      const pos = h.app.position(text, off);
+      const ref = legacyPosition(text, off);
+      assert.deepEqual({ line: pos.line, character: pos.character }, ref, `position mismatch for ${JSON.stringify(text)} @ ${off}`);
+      assert.equal(h.app.offset(text, pos), legacyOffset(text, ref), `offset round-trip mismatch for ${JSON.stringify(text)} @ ${off}`);
+    }
+    // Clamping checks
+    assert.deepEqual({ line: h.app.position(text, -5).line, character: h.app.position(text, -5).character }, { line: 0, character: 0 });
+    const eof = h.app.position(text, text.length + 50);
+    assert.deepEqual({ line: eof.line, character: eof.character }, legacyPosition(text, text.length));
+    // Out-of-range line and character
+    assert.equal(h.app.offset(text, { line: 99, character: 5 }), text.length);
+    assert.equal(h.app.offset(text, { line: 0, character: text.length + 20 }), text.length);
+    assert.equal(h.app.offset(text, { line: -2, character: 3 }), Math.min(text.length, 3));
+    assert.equal(h.app.offset(text, { line: 0, character: -1 }), 0);
+  }
+
+  // 10,000-line file parity and cache reuse
+  const lines = Array.from({ length: 10000 }, (_, i) => `wire sig_${i} = 1'b${i & 1};`);
+  const big = lines.join('\n') + '\n';
+  h.app.lineStartsCache.clear();
+  const sampleOffsets = [0, 10, big.indexOf('sig_5000'), big.indexOf('sig_9999'), big.length - 1, big.length];
+  for (const off of sampleOffsets) {
+    const pos = h.app.position(big, off);
+    assert.deepEqual({ line: pos.line, character: pos.character }, legacyPosition(big, off));
+    assert.equal(h.app.offset(big, pos), off);
+  }
+  const cachedRef = h.app.lineStartsCache.get(big);
+  assert.ok(Array.isArray(cachedRef) && cachedRef.length === 10001);
+  assert.equal(h.app.lineStarts(big), cachedRef, 'repeated lookup reuses cached lineStarts array');
+  assert.equal(h.app.offset(big, { line: 10001, character: 0 }), big.length);
+  assert.equal(h.app.offset(big, { line: 10000, character: 0 }), big.length);
+
+  await h.app.closeProject();
+  assert.equal(h.app.lineStartsCache.size, 0, 'closeProject clears lineStartsCache');
+});
+
+test('project-mode watchers narrow globs by extension and fall back to wildcard for extensionless entries', timeout, async t => {
+  const h = harness(t);
+  const root = path.resolve('synthetic-lifecycle', 'globproj');
+  const extDir = path.resolve('synthetic-lifecycle', 'extlib');
+  const xpr = path.join(root, 'globproj.xpr');
+  const topV = path.join(root, 'rtl', 'top.v');
+  const consXdc = path.join(root, 'constr', 'pins.xdc');
+  const extPkg = path.join(extDir, 'pkg.svh');
+  const extCustom = path.join(extDir, 'defs.inc');
+
+  // Case 1: narrowed extensions inside root (recursive) and outside root (non-recursive)
+  h.load = async () => ({
+    path: xpr, root, name: 'globproj', top: 'top', warnings: [],
+    sourceFiles: [topV, extPkg], includeDirs: [extDir], defines: [],
+    filesets: [{ name: 'sources_1', type: 'DesignSrcs' }],
+    files: [
+      { path: topV, fileset: 'sources_1', exists: true, enabled: true },
+      { path: consXdc, fileset: 'constrs_1', exists: true, enabled: true },
+      { path: extPkg, fileset: 'sources_1', exists: true, enabled: true },
+      { path: extCustom, fileset: 'sources_1', exists: true, enabled: true },
+    ],
+  });
+  await h.app.selectProject(xpr);
+  let watchers = h.liveWatchers();
+  assert.equal(watchers.length, 2);
+  assert.equal(canonical(watchers[0].pattern.base), canonical(root));
+  assert.equal(watchers[0].pattern.pattern, '**/*.{sv,svh,v,vh,vhd,vhdl,xdc,xpr}');
+  assert.equal(canonical(watchers[1].pattern.base), canonical(extDir));
+  assert.equal(watchers[1].pattern.pattern, '*.{inc,sv,svh,v,vh,vhd,vhdl}');
+
+  // Case 2: extensionless filelist inside root and outside root fall back to '**/*' and '*'
+  const extlessIn = path.join(root, 'filelist');
+  const extlessOut = path.join(extDir, 'MANIFEST');
+  h.load = async () => ({
+    path: xpr, root, name: 'globproj', top: 'top', warnings: [],
+    sourceFiles: [topV], includeDirs: [extDir], defines: [],
+    filesets: [{ name: 'sources_1', type: 'DesignSrcs' }],
+    files: [
+      { path: topV, fileset: 'sources_1', exists: true, enabled: true },
+      { path: extlessIn, fileset: 'sources_1', exists: true, enabled: true },
+      { path: extlessOut, fileset: 'sources_1', exists: true, enabled: true },
+    ],
+  });
+  await h.app.load(xpr);
+  watchers = h.liveWatchers();
+  assert.equal(watchers.length, 2);
+  assert.equal(watchers[0].pattern.pattern, '**/*');
+  assert.equal(watchers[1].pattern.pattern, '*');
+});
+
+test('load passes deferTopInference and resolves deferred top via index.inferTop before backend start', timeout, async t => {
+  const h = harness(t);
+  let capturedOptions;
+  let inferArg;
+  const xpr = h.xpr('Deferred');
+  const src = h.source('Deferred');
+  const origInferTop = indexer.HdlIndex.prototype.inferTop;
+  indexer.HdlIndex.prototype.inferTop = function stubInferTop(meta) {
+    inferArg = meta;
+    return 'inferred_top';
+  };
+  t.after(() => {
+    if (origInferTop === undefined) delete indexer.HdlIndex.prototype.inferTop;
+    else indexer.HdlIndex.prototype.inferTop = origInferTop;
+  });
+
+  h.load = async (_target, opts) => {
+    capturedOptions = opts;
+    return {
+      path: xpr, root: path.dirname(xpr), name: 'Deferred', top: '',
+      topInference: { preferredName: 'Deferred' },
+      warnings: [], sourceFiles: [src], includeDirs: [], defines: [],
+      filesets: [
+        { name: 'constrs_1', type: 'Constrs', top: '' },
+        { name: 'sources_1', type: 'DesignSrcs', top: '' },
+      ],
+      files: [{ path: src, fileset: 'sources_1', exists: true, enabled: true }],
+    };
+  };
+
+  await h.app.selectProject(xpr);
+  assert.equal(capturedOptions.deferTopInference, true);
+  assert.deepEqual(inferArg, { preferredName: 'Deferred' });
+  assert.equal(h.app.project.top, 'inferred_top');
+  assert.equal(h.app.project.filesets[0].top, '');
+  assert.equal(h.app.project.filesets[1].top, 'inferred_top');
+  assert.equal(h.lastStartOptions.project.top, 'inferred_top');
 });

@@ -1,0 +1,68 @@
+{
+  "name": "Xilinx Design Constraints",
+  "scopeName": "source.xdc",
+  "patterns": [
+    { "include": "source.tcl#script-boundaries" },
+    {
+      "name": "meta.command.units.xdc",
+      "begin": "(set_units)(?=[\\s;\\]}]|\\\\\\n)",
+      "beginCaptures": {
+        "1": { "name": "support.function.constraint.xdc" }
+      },
+      "end": "(?=[;\\]}\\n])",
+      "patterns": [
+        { "include": "source.sdc#quantity" },
+        { "include": "source.sdc#unit" },
+        { "include": "source.tcl#arguments" }
+      ]
+    },
+    {
+      "name": "meta.command.set-property.xdc",
+      "begin": "(set_property)(?=[\\s;\\]}]|\\\\\\n)",
+      "beginCaptures": {
+        "1": { "name": "support.function.constraint.xdc" }
+      },
+      "end": "(?=[;\\]}\\n])",
+      "patterns": [
+        {
+          "name": "meta.braced.tcl",
+          "begin": "(?<=-dict)[ \\t]+(\\{)",
+          "beginCaptures": {
+            "1": { "name": "punctuation.section.braces.begin.tcl" }
+          },
+          "end": "\\}",
+          "endCaptures": {
+            "0": { "name": "punctuation.section.braces.end.tcl" }
+          },
+          "patterns": [
+            {
+              "match": "(?:PACKAGE_PIN|IOSTANDARD|PULLUP|PULLDOWN|KEEPER|SLEW|DRIVE|DIFF_TERM|DIFF_TERM_ADV|INTERNAL_VREF|ASYNC_REG|DONT_TOUCH|MARK_DEBUG|KEEP|KEEP_HIERARCHY|MAX_FANOUT|RAM_STYLE|ROM_STYLE|USE_DSP|SHREG_EXTRACT|CLOCK_DEDICATED_ROUTE|USER_CLOCK_ROOT|LOC|BEL|PROHIBIT|CONFIG_VOLTAGE|CFGBVS|BITSTREAM\\.[A-Z0-9_.]+)(?=[\\s;\\]}]|\\\\\\n)",
+              "name": "support.constant.property.xdc"
+            },
+            { "include": "source.tcl#braced-word" },
+            { "include": "source.tcl#identifier" }
+          ]
+        },
+        {
+          "match": "(?:PACKAGE_PIN|IOSTANDARD|PULLUP|PULLDOWN|KEEPER|SLEW|DRIVE|DIFF_TERM|DIFF_TERM_ADV|INTERNAL_VREF|ASYNC_REG|DONT_TOUCH|MARK_DEBUG|KEEP|KEEP_HIERARCHY|MAX_FANOUT|RAM_STYLE|ROM_STYLE|USE_DSP|SHREG_EXTRACT|CLOCK_DEDICATED_ROUTE|USER_CLOCK_ROOT|LOC|BEL|PROHIBIT|CONFIG_VOLTAGE|CFGBVS|BITSTREAM\\.[A-Z0-9_.]+)(?=[\\s;\\]}]|\\\\\\n)",
+          "name": "support.constant.property.xdc"
+        },
+        { "include": "source.tcl#arguments" }
+      ]
+    },
+    {
+      "name": "meta.command.xdc",
+      "begin": "(?=[^\\s;\\]}])",
+      "end": "(?=[;\\]}\\n])",
+      "patterns": [
+        {
+          "match": "\\G(?:create_clock|create_generated_clock|set_input_delay|set_output_delay|set_clock_groups|set_false_path|set_max_delay|set_min_delay|set_multicycle_path|set_clock_uncertainty|set_clock_latency|set_case_analysis|set_disable_timing|set_load|set_driving_cell|get_ports|get_pins|get_nets|get_cells|get_clocks|all_inputs|all_outputs|all_clocks|all_registers|set_input_jitter|set_system_jitter|set_property|get_iobanks|get_sites|get_bels|current_design|current_instance|create_pblock|add_cells_to_pblock|resize_pblock|create_waiver)(?=[\\s;\\]}]|\\\\\\n)",
+          "name": "support.function.constraint.xdc"
+        },
+        { "include": "source.tcl#command-head" },
+        { "include": "source.sdc#quantity" },
+        { "include": "source.tcl#arguments" }
+      ]
+    }
+  ]
+}

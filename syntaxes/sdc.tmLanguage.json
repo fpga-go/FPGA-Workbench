@@ -1,0 +1,68 @@
+{
+  "name": "Synopsys Design Constraints",
+  "scopeName": "source.sdc",
+  "patterns": [
+    { "include": "source.tcl#script-boundaries" },
+    {
+      "name": "meta.command.attribute.sdc",
+      "begin": "(define_attribute|define_global_attribute)(?=[\\s;\\]}]|\\\\\\n)",
+      "beginCaptures": {
+        "1": { "name": "support.function.constraint.sdc" }
+      },
+      "end": "(?=[;\\]}\\n])",
+      "patterns": [
+        {
+          "match": "\\{(syn_[A-Za-z0-9_]+)\\}(?=[\\s;\\]}]|\\\\\\n)",
+          "captures": {
+            "1": { "name": "entity.other.attribute-name.sdc" }
+          }
+        },
+        {
+          "match": "syn_[A-Za-z0-9_]+(?=[\\s;\\]}]|\\\\\\n)",
+          "name": "entity.other.attribute-name.sdc"
+        },
+        { "include": "source.tcl#arguments" }
+      ]
+    },
+    {
+      "name": "meta.command.units.sdc",
+      "begin": "(set_units)(?=[\\s;\\]}]|\\\\\\n)",
+      "beginCaptures": {
+        "1": { "name": "support.function.constraint.sdc" }
+      },
+      "end": "(?=[;\\]}\\n])",
+      "patterns": [
+        { "include": "#quantity" },
+        { "include": "#unit" },
+        { "include": "source.tcl#arguments" }
+      ]
+    },
+    {
+      "name": "meta.command.sdc",
+      "begin": "(?=[^\\s;\\]}])",
+      "end": "(?=[;\\]}\\n])",
+      "patterns": [
+        {
+          "match": "\\G(?:create_clock|create_generated_clock|set_input_delay|set_output_delay|set_clock_groups|set_false_path|set_max_delay|set_min_delay|set_multicycle_path|set_clock_uncertainty|set_clock_latency|set_case_analysis|set_disable_timing|set_load|set_driving_cell|get_ports|get_pins|get_nets|get_cells|get_clocks|all_inputs|all_outputs|all_clocks|all_registers|derive_pll_clocks|derive_clock_uncertainty|set_clock_transition|set_input_transition|set_max_fanout|set_max_capacitance|set_max_transition|get_keepers|get_registers|define_scope_collection|syn_[A-Za-z0-9_]+)(?=[\\s;\\]}]|\\\\\\n)",
+          "name": "support.function.constraint.sdc"
+        },
+        { "include": "source.tcl#command-head" },
+        { "include": "#quantity" },
+        { "include": "source.tcl#arguments" }
+      ]
+    }
+  ],
+  "repository": {
+    "unit": {
+      "name": "keyword.other.unit.sdc",
+      "match": "(?:[fpnum]?s|[kMG]?Hz|[fpnum]?F|[kM]?Ohm|[mun]?V|[mun]?A|[mun]?W)(?=[\\s;\\]}]|\\\\\\n)"
+    },
+    "quantity": {
+      "match": "([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)((?:[fpnum]?s|[kMG]?Hz|[fpnum]?F|[kM]?Ohm|[mun]?V|[mun]?A|[mun]?W))(?=[\\s;\\]}]|\\\\\\n)",
+      "captures": {
+        "1": { "name": "constant.numeric.tcl" },
+        "2": { "name": "keyword.other.unit.sdc" }
+      }
+    }
+  }
+}

@@ -5,7 +5,7 @@ const textmate = require('vscode-textmate');
 const oniguruma = require('vscode-oniguruma');
 
 const languages = { verilog: 'hdl.tmLanguage.json', systemverilog: 'systemverilog.tmLanguage.json' };
-const LINE_TIME_LIMIT = 25;
+const LINE_TIME_LIMIT = 50;
 const YIELD_LINES = 128;
 const YIELD_MS = 8;
 const DECLARATION_WORDS = new Set(('module macromodule endmodule primitive endprimitive interface endinterface ' +
@@ -51,6 +51,8 @@ async function createTokenizer(extensionPath) {
       if (!pending.has(languageId)) pending.set(languageId, registry.loadGrammar(`source.${languageId}`).then(grammar => {
         if (disposed) throw new Error('HDL tokenizer is disposed');
         if (!grammar) throw new Error(`Missing HDL grammar: ${languageId}`);
+        // Warm Oniguruma regex compilation before per-line timing checks start.
+        grammar.tokenizeLine('', textmate.INITIAL);
         return grammar;
       }));
       return pending.get(languageId);

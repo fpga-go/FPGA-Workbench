@@ -21,3 +21,7 @@ The test uses pinned `vscode-textmate` and `vscode-oniguruma` runtime dependenci
 These are lexical rules. They do not resolve typedefs, distinguish every identifier by its declaration, evaluate macro branches, or prove HDL validity. For example, `-32'sd1` has an external unary minus; `32'sd-1` is malformed and is tested only for tokenizer recovery. Deeply ambiguous type/call/instance contexts can retain generic identifier scopes. Signal navigation and project analysis are separate features.
 
 To update the baseline, review the new commit and its component licenses first. Compare each original grammar with the pinned version, reapply only the documented corrections, update original/local hashes and immutable URLs, and run the tokenizer tests plus the extension's normal build checks. Do not overwrite a grammar from a moving branch or regenerate the SV JSON from a different YAML revision without recording that source.
+
+## Tcl, constraints and VHDL
+
+FPGA Workbench provides its own Tcl, XDC, SDC, PDC, LPF and VHDL TextMate grammars. XDC, SDC and PDC share the Tcl rules for command substitution, quoting and comments. All six grammars use the editor's current theme.

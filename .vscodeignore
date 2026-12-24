@@ -5,6 +5,9 @@
 !LICENSE.txt
 !THIRD_PARTY_NOTICES.txt
 !language-configuration.json
+!vhdl-language-configuration.json
+!tcl-language-configuration.json
+!lpf-language-configuration.json
 !dist/extension.js
 !skills/fpga-workbench-filelist/SKILL.md
 !skills/fpga-workbench-filelist/scripts/export-filelist.cjs
@@ -12,7 +15,6 @@
 !skills/fpga-workbench-filelist/THIRD_PARTY_NOTICES.txt
 !media/fpga.svg
 !media/fpga-go-marketplace.png
-!media/navigation-overview.png
 !syntaxes/*.json
 !snippets/*.json
 !vendor/slang/**

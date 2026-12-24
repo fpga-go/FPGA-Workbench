@@ -26,7 +26,31 @@ test('the manifest defaults to native theme coloring and keeps fixed colors opt-
   assert.equal(setting.default, 'theme');
   assert.equal(setting.scope, 'window');
   assert.deepEqual(setting.enum, ['theme', 'fixed', 'custom']);
-  assert.equal(manifest.contributes.grammars.length, 2, 'Native mode retains both bundled HDL grammars');
+  for (const [language, file] of Object.entries(files)) {
+    const grammars = manifest.contributes.grammars.filter(entry => entry.language === language);
+    assert.deepEqual(grammars.map(({ scopeName, path }) => [scopeName, path]), [[`source.${language}`, file]]);
+  }
+});
+
+test('constraint, Tcl and VHDL extensions select a bundled grammar and editor configuration', () => {
+  const { contributes } = require('../package.json');
+  const expected = {
+    xdc: ['.xdc'], sdc: ['.sdc', '.fdc', '.ndc'], pdc: ['.pdc'],
+    lpf: ['.lpf', '.prf'], tcl: ['.tcl'], vhdl: ['.vhd', '.vhdl']
+  };
+  for (const [id, extensions] of Object.entries(expected)) {
+    const [language] = contributes.languages.filter(language => language.id === id);
+    for (const extension of extensions) {
+      assert.deepEqual(contributes.languages.filter(entry => entry.extensions.includes(extension)).map(entry => entry.id), [id]);
+    }
+    const config = JSON.parse(fs.readFileSync(path.join(root, language.configuration), 'utf8'));
+    assert.ok(config.comments.lineComment && config.brackets.length && config.folding);
+    const grammars = contributes.grammars.filter(grammar => grammar.language === id);
+    assert.equal(grammars.length, 1);
+    const [grammar] = grammars;
+    assert.equal(grammar.scopeName, `source.${id}`);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, grammar.path), 'utf8')).scopeName, grammar.scopeName);
+  }
 });
 
 let registryPromise;
