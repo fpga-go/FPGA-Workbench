@@ -2,7 +2,7 @@
   "name": "fpga-workbench",
   "displayName": "FPGA Workbench · 工程导航",
   "description": "任意目录打开文件夹，选中工程文件，剩下的交给我吧。",
-  "version": "0.3.0",
+  "version": "0.4.2",
   "publisher": "fpga-go",
   "icon": "media/fpga-go-marketplace.png",
   "galleryBanner": {
@@ -21,6 +21,8 @@
   "keywords": [
     "FPGA",
     "Vivado",
+    "Quartus",
+    "Gowin",
     "Lattice",
     "Microsemi",
     "Libero",
@@ -28,6 +30,10 @@
     "SystemVerilog",
     "VHDL",
     "XPR",
+    "QPF",
+    "QSF",
+    "GPRJ",
+    "CST",
     "LPF",
     "LDF",
     "PRJX"
@@ -41,8 +47,13 @@
     "onLanguage:sdc",
     "onLanguage:pdc",
     "onLanguage:lpf",
+    "onLanguage:qsf",
+    "onLanguage:cst",
     "onLanguage:tcl",
     "workspaceContains:**/*.xpr",
+    "workspaceContains:**/*.qpf",
+    "workspaceContains:**/*.qsf",
+    "workspaceContains:**/*.gprj",
     "workspaceContains:**/*.lpf",
     "workspaceContains:**/*.ldf",
     "workspaceContains:**/*.prjx"
@@ -215,6 +226,99 @@
         "command": "fpgaWorkbench.toggleMinimapCommentHeaders",
         "title": "切换缩略图注释放大",
         "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.configureMinimapCommentHeaders",
+        "title": "配置缩略图注释风格与开关",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.toggleCursorGuides",
+        "title": "切换 gVim 十字光标",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.configureCursorGuides",
+        "title": "配置 gVim 十字光标与行列提示",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.configureColorColumns",
+        "title": "配置仿 Vim 固定列暗色分块",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.toggleCursorRuler",
+        "title": "切换实时行号与列号提示",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.toggleHover",
+        "title": "切换信号与约束悬停提示",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.togglePortCodeLens",
+        "title": "切换顶层端口管脚与时钟摘要",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.openControlCenter",
+        "title": "打开中文快捷控制台",
+        "category": "FPGA",
+        "icon": "$(dashboard)"
+      },
+      {
+        "command": "fpgaWorkbench.openWalkthrough",
+        "title": "打开 3 分钟中文图文新手向导",
+        "category": "FPGA",
+        "icon": "$(mortar-board)"
+      },
+      {
+        "command": "fpgaWorkbench.encodingAdvice",
+        "title": "查看工程中文编码建议与乱码诊断",
+        "category": "FPGA",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "fpgaWorkbench.enableAutoGuessEncoding",
+        "title": "开启 FPGA 文件中文编码自动识别",
+        "category": "FPGA"
+      },
+      {
+        "command": "fpgaWorkbench.createModule",
+        "title": "新建 FPGA 模块向导",
+        "category": "FPGA",
+        "icon": "$(new-file)"
+      },
+      {
+        "command": "fpgaWorkbench.generateTestbench",
+        "title": "由当前模块一键生成 Testbench",
+        "category": "FPGA",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "fpgaWorkbench.alignCode",
+        "title": "代码列对齐（端口/信号/例化）",
+        "category": "FPGA",
+        "icon": "$(list-flat)"
+      },
+      {
+        "command": "fpgaWorkbench.declareInstanceWires",
+        "title": "自动声明例化未定义连线 (wire)",
+        "category": "FPGA",
+        "icon": "$(wand)"
+      },
+      {
+        "command": "fpgaWorkbench.jumpToMatchingBlock",
+        "title": "跳转到配对块 (begin↔end)",
+        "category": "FPGA",
+        "icon": "$(arrow-swap)"
+      },
+      {
+        "command": "fpgaWorkbench.selectMatchingBlock",
+        "title": "选中当前配对块范围",
+        "category": "FPGA"
       }
     ],
     "viewsContainers": {
@@ -228,6 +332,10 @@
     },
     "views": {
       "fpgaWorkbench": [
+        {
+          "id": "fpgaWorkbench.controls",
+          "name": "FPGA 快捷控制台"
+        },
         {
           "id": "fpgaWorkbench.files",
           "name": "工程文件"
@@ -245,12 +353,81 @@
     "viewsWelcome": [
       {
         "view": "fpgaWorkbench.files",
-        "contents": "任意目录打开文件夹，选中工程文件，或直接打开源码目录。\n支持 Vivado (.xpr) · Diamond (.lpf / .ldf) · Libero (.prjx) · Filelist · 非工程模式\n[选择工程](command:fpgaWorkbench.selectProject)\n[非工程模式（目录 / 源码）](command:fpgaWorkbench.openNonProject)",
+        "contents": "任意目录打开文件夹，选中工程文件，或直接打开源码目录。\n支持 Vivado (.xpr) · Quartus (.qpf / .qsf) · Gowin (.gprj / .cst) · Diamond (.lpf / .ldf) · Libero (.prjx) · Filelist · 非工程模式\n[选择工程](command:fpgaWorkbench.selectProject)\n[非工程模式（目录 / 源码）](command:fpgaWorkbench.openNonProject)\n[新建 FPGA 模块](command:fpgaWorkbench.createModule)\n[3 分钟中文新手向导](command:fpgaWorkbench.openWalkthrough)",
         "when": "!fpgaWorkbench.hasProject"
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "fpgaBeginner",
+        "title": "FPGA Workbench · 3 分钟中文新手上手",
+        "description": "零基础打开或发现工程、追信号与管脚、向导式写代码、gVim 方块光标防乱码与免配 PATH 语法体检。",
+        "steps": [
+          {
+            "id": "step-project",
+            "title": "1. 打开工程或源码目录",
+            "description": "自动识别 Vivado / Quartus / Gowin / Diamond / Libero 工程，或无工程直接打开源码文件夹。\n[打开 FPGA 工程](command:fpgaWorkbench.selectProject)\n[非工程模式打开目录](command:fpgaWorkbench.openNonProject)",
+            "media": {
+              "markdown": "walkthroughs/step-project.md"
+            }
+          },
+          {
+            "id": "step-navigate",
+            "title": "2. 追模块、追信号与管脚反查",
+            "description": "按住 Ctrl + 左键在多层 RTL 与约束管脚之间双向跳转，可选开启悬停详情与端口约束摘要。\n[切换悬停提示](command:fpgaWorkbench.toggleHover)\n[切换顶层端口管脚摘要](command:fpgaWorkbench.togglePortCodeLens)",
+            "media": {
+              "markdown": "walkthroughs/step-navigate.md"
+            }
+          },
+          {
+            "id": "step-edit",
+            "title": "3. 快速写代码、对齐与例化",
+            "description": "使用中文向导新建模块或一键生成 Testbench，自动补齐 wire 连线并对齐端口与例化列。\n[新建 FPGA 模块向导](command:fpgaWorkbench.createModule)\n[一键生成 Testbench](command:fpgaWorkbench.generateTestbench)",
+            "media": {
+              "markdown": "walkthroughs/step-edit.md"
+            }
+          },
+          {
+            "id": "step-cursor-encoding",
+            "title": "4. gVim 横行竖列色块与中文防乱码",
+            "description": "默认启用无边框横行竖列色块并保持原生竖线输入光标（可选 gVim 小方框光标），同时按 Vivado 2024.2 分界守护 GB2312 / UTF-8 中文注释。\n[配置 gVim 十字光标](command:fpgaWorkbench.configureCursorGuides)\n[查看中文编码建议](command:fpgaWorkbench.encodingAdvice)",
+            "media": {
+              "markdown": "walkthroughs/step-cursor-encoding.md"
+            }
+          },
+          {
+            "id": "step-lint",
+            "title": "5. 免配 PATH 语法体检与白话提示",
+            "description": "自动探测本机编译器或开启内置 slang 语义诊断，英文报错自动附带中文白话原因提示。\n[配置编译器语法检查](command:fpgaWorkbench.configureLint)\n[切换内置 slang 诊断](command:fpgaWorkbench.configureSlangDiagnostics)",
+            "media": {
+              "markdown": "walkthroughs/step-lint.md"
+            }
+          }
+        ]
       }
     ],
     "menus": {
       "view/title": [
+        {
+          "command": "fpgaWorkbench.refresh",
+          "when": "view == fpgaWorkbench.controls",
+          "group": "navigation@1"
+        },
+        {
+          "command": "fpgaWorkbench.createModule",
+          "when": "view == fpgaWorkbench.controls",
+          "group": "navigation@2"
+        },
+        {
+          "command": "fpgaWorkbench.openWalkthrough",
+          "when": "view == fpgaWorkbench.controls",
+          "group": "navigation@3"
+        },
+        {
+          "command": "fpgaWorkbench.openControlCenter",
+          "when": "view == fpgaWorkbench.controls",
+          "group": "navigation@4"
+        },
         {
           "command": "fpgaWorkbench.runLint",
           "when": "view == fpgaWorkbench.lint",
@@ -265,6 +442,11 @@
           "command": "fpgaWorkbench.showLintOutput",
           "when": "view == fpgaWorkbench.lint",
           "group": "navigation@3"
+        },
+        {
+          "command": "fpgaWorkbench.refresh",
+          "when": "view == fpgaWorkbench.lint",
+          "group": "navigation@4"
         },
         {
           "command": "fpgaWorkbench.configureLint",
@@ -283,6 +465,11 @@
           "command": "fpgaWorkbench.openNonProject",
           "when": "view == fpgaWorkbench.files && !fpgaWorkbench.hasProject",
           "group": "navigation@2"
+        },
+        {
+          "command": "fpgaWorkbench.refresh",
+          "when": "view == fpgaWorkbench.files && !fpgaWorkbench.hasProject",
+          "group": "navigation@3"
         },
         {
           "command": "fpgaWorkbench.openNonProject",
@@ -325,12 +512,36 @@
           "when": "view == fpgaWorkbench.files"
         },
         {
+          "command": "fpgaWorkbench.createModule",
+          "when": "view == fpgaWorkbench.files"
+        },
+        {
           "command": "fpgaWorkbench.selectTop",
           "when": "view == fpgaWorkbench.hierarchy && fpgaWorkbench.loaded",
-          "group": "navigation"
+          "group": "navigation@1"
+        },
+        {
+          "command": "fpgaWorkbench.refresh",
+          "when": "view == fpgaWorkbench.hierarchy && fpgaWorkbench.hasProject",
+          "group": "navigation@2"
         }
       ],
       "view/item/context": [
+        {
+          "command": "fpgaWorkbench.refresh",
+          "when": "view == fpgaWorkbench.controls && viewItem == fpgaWorkbench.ccProject",
+          "group": "inline@1"
+        },
+        {
+          "command": "fpgaWorkbench.refresh",
+          "when": "view == fpgaWorkbench.files && viewItem == fpgaWorkbench.project",
+          "group": "inline@1"
+        },
+        {
+          "command": "fpgaWorkbench.refresh",
+          "when": "view == fpgaWorkbench.lint && viewItem == fpgaWorkbench.lintSlang",
+          "group": "inline@1"
+        },
         {
           "command": "fpgaWorkbench.setNonProjectScope",
           "when": "view == fpgaWorkbench.files && viewItem == fpgaWorkbench.project && fpgaWorkbench.nonProject",
@@ -342,9 +553,14 @@
           "group": "project@1"
         },
         {
-          "command": "fpgaWorkbench.closeProject",
+          "command": "fpgaWorkbench.refresh",
           "when": "view == fpgaWorkbench.files && viewItem == fpgaWorkbench.project",
           "group": "project@2"
+        },
+        {
+          "command": "fpgaWorkbench.closeProject",
+          "when": "view == fpgaWorkbench.files && viewItem == fpgaWorkbench.project",
+          "group": "project@3"
         }
       ],
       "explorer/context": [
@@ -352,6 +568,16 @@
           "command": "fpgaWorkbench.openNonProject",
           "when": "explorerResourceIsFolder || resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "navigation@10"
+        },
+        {
+          "command": "fpgaWorkbench.createModule",
+          "when": "explorerResourceIsFolder || resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "fpgaWorkbench.edit@1"
+        },
+        {
+          "command": "fpgaWorkbench.generateTestbench",
+          "when": "resourceExtname =~ /\\.(v|sv|vhd|vhdl)$/i",
+          "group": "fpgaWorkbench.edit@2"
         }
       ],
       "editor/context": [
@@ -394,6 +620,26 @@
           "command": "fpgaWorkbench.insertInstantiation",
           "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
           "group": "fpgaWorkbench.instantiation@2"
+        },
+        {
+          "command": "fpgaWorkbench.alignCode",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "fpgaWorkbench.editing@1"
+        },
+        {
+          "command": "fpgaWorkbench.declareInstanceWires",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh)$/i",
+          "group": "fpgaWorkbench.editing@2"
+        },
+        {
+          "command": "fpgaWorkbench.generateTestbench",
+          "when": "resourceExtname =~ /\\.(v|sv|vhd|vhdl)$/i",
+          "group": "fpgaWorkbench.editing@3"
+        },
+        {
+          "command": "fpgaWorkbench.jumpToMatchingBlock",
+          "when": "resourceExtname =~ /\\.(v|sv|vh|svh|vhd|vhdl)$/i",
+          "group": "fpgaWorkbench.editing@4"
         }
       ]
     },
@@ -489,6 +735,28 @@
           "lpf"
         ],
         "configuration": "lpf-language-configuration.json"
+      },
+      {
+        "id": "qsf",
+        "extensions": [
+          ".qsf"
+        ],
+        "aliases": [
+          "Quartus Settings File",
+          "qsf"
+        ],
+        "configuration": "tcl-language-configuration.json"
+      },
+      {
+        "id": "cst",
+        "extensions": [
+          ".cst"
+        ],
+        "aliases": [
+          "Gowin Physical Constraints",
+          "cst"
+        ],
+        "configuration": "lpf-language-configuration.json"
       }
     ],
     "grammars": [
@@ -552,6 +820,16 @@
         "language": "lpf",
         "scopeName": "source.lpf",
         "path": "syntaxes/lpf.tmLanguage.json"
+      },
+      {
+        "language": "qsf",
+        "scopeName": "source.qsf",
+        "path": "syntaxes/qsf.tmLanguage.json"
+      },
+      {
+        "language": "cst",
+        "scopeName": "source.cst",
+        "path": "syntaxes/cst.tmLanguage.json"
       },
       {
         "language": "vhdl",
@@ -826,13 +1104,13 @@
         },
         "fpgaWorkbench.hover.enabled": {
           "type": "boolean",
-          "default": true,
-          "description": "在 HDL 与约束文件中显示悬停信息。"
+          "default": false,
+          "description": "在 HDL 与约束文件中显示悬停信息（默认关闭）。"
         },
         "fpgaWorkbench.constraints.portCodeLens": {
           "type": "boolean",
           "default": false,
-          "description": "在顶层模块端口上方显示管脚与时钟约束摘要。"
+          "description": "在顶层模块端口上方显示管脚与时钟约束摘要（默认关闭）。"
         },
         "fpgaWorkbench.diagnostics.slang": {
           "type": "string",
@@ -847,13 +1125,52 @@
             "显示错误、警告和其他诊断。"
           ],
           "default": "off",
-          "description": "控制内置 slang 语义诊断是否输出到问题面板。"
+          "description": "控制内置 slang 语义诊断是否输出到问题面板与左侧 Lint 视图。"
+        },
+        "fpgaWorkbench.diagnostics.slangScope": {
+          "type": "string",
+          "enum": [
+            "activeFile",
+            "openFiles",
+            "project"
+          ],
+          "enumDescriptions": [
+            "仅显示当前活动编辑器文件的问题（默认，响应最快且屏蔽后台 IP 无关报错）。",
+            "显示所有已打开编辑器标签页文件的问题。",
+            "显示当前工程全部源文件的问题。"
+          ],
+          "default": "activeFile",
+          "description": "控制内置 slang 实时诊断的文件显示范围。"
         },
         "fpgaWorkbench.minimap.commentHeaders": {
           "type": "boolean",
           "scope": "window",
-          "default": true,
-          "description": "在右侧缩略图中放大显示独立注释标题。"
+          "default": false,
+          "description": "在右侧缩略图中按所选注释风格放大显示分区标题（默认关闭）。",
+          "markdownDescription": "在右侧缩略图（Minimap）中放大显示注释分区标题（默认**关闭**）。\n\n- **开启方式 1（当前页勾选）**：勾选此开关后，立即按 `#fpgaWorkbench.minimap.commentStyles#` 所选风格（默认 `block`，即 `/* 标题 */`、`/**** 标题 ****/` 与三行星号框）放大标题。\n- **开启方式 2（可视化快捷菜单）**：按 `Ctrl+Shift+P` 输入并运行 **`FPGA: 配置缩略图注释风格与开关`**，勾选任一风格即自动开启总开关，全部取消即自动关闭。\n- **说明**：显式标记 `// MARK: 标题` 与折叠区 `// #region 标题` 始终支持；标题字号可在 `#fpgaWorkbench.minimap.sectionHeaderFontSize#` 中调整（默认 `12`）。"
+        },
+        "fpgaWorkbench.minimap.commentStyles": {
+          "type": "array",
+          "scope": "window",
+          "uniqueItems": true,
+          "default": [
+            "block"
+          ],
+          "items": {
+            "type": "string",
+            "enum": [
+              "block",
+              "divider",
+              "line"
+            ],
+            "enumDescriptions": [
+              "推荐 · 块注释与星号框：仅放大 /* 标题 */、/**** 标题 ****/、三行星号框（首行 /****、中间 * 标题、末行 ****/）及 XDC/Tcl # /**** 标题 ****/，自动排除多行文件头模板与被注释代码。",
+              "带分隔线的单行注释：放大单侧或两侧带 ===、--- 或 ***（至少 2 个符号）的分节注释，如 Verilog // === 接收状态机 ===、VHDL -- === 状态机 ===、XDC/Tcl # --- 时钟约束 ---。",
+              "普通独立单行注释：放大所有单独成行的普通注释，如 Verilog // 接收状态机、VHDL -- 状态机控制、XDC/Tcl # 主时钟约束（注释密集文件缩略图标题较多，按需开启）。"
+            ]
+          },
+          "description": "右侧缩略图放大显示的注释标题风格（可多选组合 block / divider / line；需配合开启 commentHeaders）。",
+          "markdownDescription": "右侧缩略图放大显示的注释标题风格（支持多选组合）。按以下步骤操作：\n\n1. **第一步（开启总开关）**：先勾选 `#fpgaWorkbench.minimap.commentHeaders#`（或按 `Ctrl+Shift+P` 运行 **`FPGA: 配置缩略图注释风格与开关`** 可视化勾选，勾选任意一项会自动开启总开关）。\n2. **第二步（添加/组合风格）**：点击下方 **添加项 (Add Item)** 选择一种或多种注释风格：\n   - **`block`（推荐 · 块注释与星号框）**：仅放大块注释分区标题，不会把日常单行注释刷满缩略图。\n     - 单行写法：`/* 接收状态机 */`、`/**** 接收状态机 ****/`、XDC/Tcl `# /**** 时钟约束 ****/` 或 `# **** 时钟约束 ****`\n     - 三行星号框写法：首行 `/********`，中间单行 `* 接收状态机`，末行 `********/`\n     - 自动排除：文件头多行版权/作者模板（超过 1 行正文）、纯分隔线 `/***/`、含分号或赋值符的被注释代码。\n   - **`divider`（带分隔线的单行注释）**：仅放大带 `===`、`---` 或 `***`（至少 2 个符号）修饰的分节行注释。\n     - 写法示例：Verilog `// === 接收状态机 ===`、`// --- 发送控制 ---`；VHDL `-- === 状态机 ===`；XDC/Tcl `# --- 时钟约束 ---`\n   - **`line`（普通独立单行注释）**：放大所有单独占一行的普通注释（文件注释密集时缩略图标题会较多，按需开启）。\n     - 写法示例：Verilog `// 接收状态机`；VHDL `-- 状态机控制`；XDC/Tcl `# 主时钟约束`（自动排除行尾注释与被注释掉的代码语句）。\n3. **补充提示**：显式标记 `// MARK: 标题` 与折叠区 `// #region 标题` 始终支持；标题字号可在 `#fpgaWorkbench.minimap.sectionHeaderFontSize#` 中调整（默认 `12`）。"
         },
         "fpgaWorkbench.minimap.sectionHeaderFontSize": {
           "type": "integer",
@@ -862,57 +1179,172 @@
           "maximum": 24,
           "default": 12,
           "description": "右侧缩略图注释标题字号。"
+        },
+        "fpgaWorkbench.cursor.enabled": {
+          "type": "boolean",
+          "scope": "window",
+          "default": true,
+          "description": "开启 gVim 无边框横行竖列色块辅助带。"
+        },
+        "fpgaWorkbench.cursor.cursorStyle": {
+          "type": "string",
+          "scope": "window",
+          "enum": [
+            "inherit",
+            "block",
+            "outline"
+          ],
+          "enumDescriptions": [
+            "保持编辑器原生竖线输入光标（默认，符合直接打字与退格习惯）。",
+            "gVim 实心小方框光标（反色显示框内字符）。",
+            "空心小方框光标（四周边框围住当前字符）。"
+          ],
+          "default": "inherit",
+          "description": "光标形状（默认保持原生竖线光标，也可切换为 gVim 实心或空心小方框）。"
+        },
+        "fpgaWorkbench.cursor.horizontal": {
+          "type": "boolean",
+          "scope": "window",
+          "default": true,
+          "description": "显示横向当前行辅助带（cursorline）。"
+        },
+        "fpgaWorkbench.cursor.vertical": {
+          "type": "boolean",
+          "scope": "window",
+          "default": true,
+          "description": "在可视区显示纵向当前列对齐带（cursorcolumn）。"
+        },
+        "fpgaWorkbench.cursor.style": {
+          "type": "string",
+          "scope": "window",
+          "enum": [
+            "block",
+            "crosshair",
+            "line"
+          ],
+          "enumDescriptions": [
+            "gVim 经典无边框整行半透明底色加 1ch 纵向列色块（推荐默认）。",
+            "当前行浅底色加 1px 底边线，当前列显示 1px 纵向细线。",
+            "仅显示 1px 横向底边线与 1px 纵向列细线，不填充底色。"
+          ],
+          "default": "block",
+          "description": "gVim 横行竖列视觉样式。"
+        },
+        "fpgaWorkbench.cursor.scope": {
+          "type": "string",
+          "scope": "window",
+          "enum": [
+            "fpga",
+            "all"
+          ],
+          "enumDescriptions": [
+            "仅在 Verilog、SystemVerilog、VHDL、Tcl 与约束文件中生效。",
+            "在所有常规代码编辑器中生效。"
+          ],
+          "default": "fpga",
+          "description": "gVim 十字光标与行列提示的生效语言范围。"
+        },
+        "fpgaWorkbench.cursor.inlinePosition": {
+          "type": "boolean",
+          "scope": "window",
+          "default": false,
+          "description": "在当前行行尾显示实时行号、视觉列号与选区提示（默认关闭）。"
+        },
+        "fpgaWorkbench.cursor.statusBar": {
+          "type": "boolean",
+          "scope": "window",
+          "default": false,
+          "description": "在底部状态栏右侧显示 gVim 实时行列标尺（默认关闭）。"
+        },
+        "fpgaWorkbench.cursor.color": {
+          "type": "string",
+          "scope": "window",
+          "default": "",
+          "pattern": "^(|#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?)$",
+          "description": "自定十字光标颜色，支持 #RRGGBB 或 #RRGGBBAA。留空时使用主题默认配色。"
+        },
+        "fpgaWorkbench.cursor.colorColumns": {
+          "type": "array",
+          "scope": "window",
+          "default": [],
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          },
+          "description": "仿 Vim 固定列暗色分块（1 基视觉列号数组，例如 [16, 32, 56, 80]，默认空数组关闭）。"
+        },
+        "fpgaWorkbench.cursor.colorColumnColor": {
+          "type": "string",
+          "scope": "window",
+          "default": "",
+          "pattern": "^(|#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?)$",
+          "description": "自定仿 Vim 固定列分块颜色，支持 #RRGGBB 或 #RRGGBBAA。留空时使用主题暗色分块。"
+        },
+        "fpgaWorkbench.encoding.guard": {
+          "type": "boolean",
+          "scope": "window",
+          "default": true,
+          "description": "检测 GB2312/GBK 中文源码按 UTF-8 误打开时的乱码并在保存前预警，同时按 Vivado 2024.2 分界提供编码建议。"
+        },
+        "fpgaWorkbench.completion.enabled": {
+          "type": "boolean",
+          "scope": "window",
+          "default": true,
+          "description": "开启 HDL 信号、参数、工程模块与约束文件顶层端口智能补全。"
+        },
+        "fpgaWorkbench.editing.autoCloseBlocks": {
+          "type": "boolean",
+          "scope": "window",
+          "default": true,
+          "description": "在 HDL 文件中输入 begin、case、generate 等起始关键字并按回车时自动补齐闭合关键字。"
+        },
+        "fpgaWorkbench.diagnostics.chineseHints": {
+          "type": "boolean",
+          "scope": "window",
+          "default": true,
+          "description": "为编译器语法检查与内置 slang 诊断消息附加中文白话原因提示。"
+        },
+        "fpgaWorkbench.onboarding.autoDiscoverProjects": {
+          "type": "boolean",
+          "scope": "window",
+          "default": true,
+          "description": "打开工作区且未加载工程时，自动扫描浅层目录中的 FPGA 工程并在控制台提供一键加载入口。"
         }
       }
     },
     "configurationDefaults": {
       "[verilog]": {
         "editor.minimap.showRegionSectionHeaders": true,
-        "editor.minimap.showMarkSectionHeaders": true,
-        "editor.minimap.sectionHeaderFontSize": 12,
-        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+        "editor.minimap.showMarkSectionHeaders": true
       },
       "[systemverilog]": {
         "editor.minimap.showRegionSectionHeaders": true,
-        "editor.minimap.showMarkSectionHeaders": true,
-        "editor.minimap.sectionHeaderFontSize": 12,
-        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+        "editor.minimap.showMarkSectionHeaders": true
       },
       "[vhdl]": {
         "editor.minimap.showRegionSectionHeaders": true,
-        "editor.minimap.showMarkSectionHeaders": true,
-        "editor.minimap.sectionHeaderFontSize": 12,
-        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+        "editor.minimap.showMarkSectionHeaders": true
       },
       "[xdc]": {
         "editor.minimap.showRegionSectionHeaders": true,
-        "editor.minimap.showMarkSectionHeaders": true,
-        "editor.minimap.sectionHeaderFontSize": 12,
-        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+        "editor.minimap.showMarkSectionHeaders": true
       },
       "[sdc]": {
         "editor.minimap.showRegionSectionHeaders": true,
-        "editor.minimap.showMarkSectionHeaders": true,
-        "editor.minimap.sectionHeaderFontSize": 12,
-        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+        "editor.minimap.showMarkSectionHeaders": true
       },
       "[pdc]": {
         "editor.minimap.showRegionSectionHeaders": true,
-        "editor.minimap.showMarkSectionHeaders": true,
-        "editor.minimap.sectionHeaderFontSize": 12,
-        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+        "editor.minimap.showMarkSectionHeaders": true
       },
       "[lpf]": {
         "editor.minimap.showRegionSectionHeaders": true,
-        "editor.minimap.showMarkSectionHeaders": true,
-        "editor.minimap.sectionHeaderFontSize": 12,
-        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+        "editor.minimap.showMarkSectionHeaders": true
       },
       "[tcl]": {
         "editor.minimap.showRegionSectionHeaders": true,
-        "editor.minimap.showMarkSectionHeaders": true,
-        "editor.minimap.sectionHeaderFontSize": 12,
-        "editor.minimap.markSectionHeaderRegex": "^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$"
+        "editor.minimap.showMarkSectionHeaders": true
       }
     },
     "snippets": [
@@ -923,6 +1355,38 @@
       {
         "language": "systemverilog",
         "path": "./snippets/hdl-sections.json"
+      },
+      {
+        "language": "verilog",
+        "path": "./snippets/hdl-beginner.json"
+      },
+      {
+        "language": "systemverilog",
+        "path": "./snippets/hdl-beginner.json"
+      },
+      {
+        "language": "xdc",
+        "path": "./snippets/constraints-beginner.json"
+      },
+      {
+        "language": "sdc",
+        "path": "./snippets/constraints-beginner.json"
+      },
+      {
+        "language": "qsf",
+        "path": "./snippets/constraints-beginner.json"
+      },
+      {
+        "language": "cst",
+        "path": "./snippets/constraints-beginner.json"
+      },
+      {
+        "language": "lpf",
+        "path": "./snippets/constraints-beginner.json"
+      },
+      {
+        "language": "pdc",
+        "path": "./snippets/constraints-beginner.json"
       }
     ]
   },

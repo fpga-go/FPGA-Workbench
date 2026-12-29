@@ -11,7 +11,18 @@ const {HdlHighlighter} = require('./highlighting');
 const {HdlLinter} = require('./linting');
 const {LintView} = require('./lint-view');
 const {CandidatePages} = require('./candidates');
+const {MinimapHeaders} = require('./minimap-headers');
+const {CursorGuides} = require('./cursor-guides');
+const {EncodingGuard, recommendedEncodingForProject, encodeText} = require('./encoding-guard');
+const {ControlCenterView, projectToolLabel} = require('./control-center');
+const {HdlCompletionProvider, ConstraintCompletionProvider, AutoCloseBlocks, extractTopPorts, HDL_COMPLETION_TRIGGER_CHARS, CONSTRAINT_COMPLETION_TRIGGER_CHARS} = require('./completion');
+const {EditingTools} = require('./editing-tools');
+const {jumpToMatchingBlock, selectMatchingBlock, provideHdlDocumentHighlights} = require('./block-nav');
+const {appendChineseDiagnosticHint} = require('./lint-explain');
+const {shouldSuppressIpDiagnostic} = require('./ip-filter');
 const key = p => process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
+const isSlangHdl = p => /\.(?:v|sv|vh|svh)$/i.test(p || '');
+const isSlangUnitHdl = p => /\.(?:v|sv)$/i.test(p || '');
 const slash = p => p.replace(/\\/g, '/');
 const withinDir = (targetPath, baseDir) => {
   if (!targetPath || !baseDir) return false;
@@ -29,14 +40,9 @@ const isVhdl = p => /\.vhdl?$/i.test(p || '');
 const isVhdlMod = m => Boolean(m && (m.vhdl || isVhdl(m.path)));
 const sameModName = (a, b, vhdl) => vhdl ? String(a || '').toLowerCase() === String(b || '').toLowerCase() : a === b;
 const selector = [{scheme:'file',pattern:'**/*.{v,sv,vh,svh,vhd,vhdl}'}];
-const constraintSelector = [{scheme:'file',pattern:'**/*.{xdc,sdc,fdc,ndc,lpf,prf,pdc}'}];
+const constraintSelector = [{scheme:'file',pattern:'**/*.{xdc,sdc,fdc,ndc,lpf,prf,pdc,qsf,cst}'}];
 const HDL_WATCH_EXTS = ['v','sv','vh','svh','vhd','vhdl'];
-const NON_PROJECT_WATCH_EXTS = ['v','sv','vh','svh','vhd','vhdl','xdc','sdc','lpf','pdc','fdc','ndc','prf'];
-const MINIMAP_LANGUAGES = ['verilog','systemverilog','vhdl','xdc','sdc','pdc','lpf','tcl'];
-const DEFAULT_MINIMAP_MARK_REGEX = '\\bMARK:\\s*(?<separator>-?)\\s*(?<label>.*)$';
-const DEFAULT_MINIMAP_FONT_SIZE = 9;
-const EXTENSION_MINIMAP_FONT_SIZE = 12;
-const FPGA_MINIMAP_MARK_REGEX = '^[ \\t]*(?://+|--+|#+(?!!))[ \\t]*(?!#?(?:region|endregion)\\b)(?:MARK:[ \\t]*(?<separator>-?)[ \\t]*|[-=*]{2,}[ \\t]*|(?!synthesis\\s+translate_|synopsys\\b|(?:if|else|end|begin|case|casex|casez|for|while|always|always_ff|always_comb|assign|wire|reg|logic|input|output|inout|localparam|parameter|module|endmodule|function|endfunction|task|endtask|generate|endgenerate)\\b(?:[\\s(:]|$))(?!.*(?:<=|:=|==|!=|\\+=|-=)))(?<label>[^-#=*\\s;/\\r\\n][^;\\r\\n]{1,60}?)[ \\t]*[-=*]*[ \\t]*$';
+const NON_PROJECT_WATCH_EXTS = ['v','sv','vh','svh','vhd','vhdl','xdc','sdc','lpf','pdc','fdc','ndc','prf','qsf','cst'];
 function watchGlob(extSet, hasExtensionless, recursive) {
   if (hasExtensionless) return recursive ? '**/*' : '*';
   const exts = [...new Set([...extSet].map(ext => String(ext || '').replace(/^\./, '').toLowerCase()).filter(Boolean))].sort();
@@ -79,7 +85,12 @@ class Workbench {
     this.constraintFiles = new Set();
     this.codeLensChange = new vscode.EventEmitter();
     this.slangDiagnostics = vscode.languages.createDiagnosticCollection?.('fpga-workbench-slang');
+    this.publishedSlangByUri = new Map();
+    this.lastActiveHdlPath = undefined;
     this.backend = new SlangBackend();
+    this.standaloneBackend = undefined;
+    this.standaloneTargetKey = '';
+    this.syncActiveHdlEditor(vscode.window.activeTextEditor);
     this.texts = new Map();
     this.lineStartsCache = new Map();
     this.dirtyDocs = new Map();
@@ -100,9 +111,13 @@ class Workbench {
     this.fileset = context.workspaceState.get('fileset');
     this.top = context.workspaceState.get('top');
     this.output = vscode.window.createOutputChannel('FPGA Workbench');
+    this.minimapHeaders = new MinimapHeaders(vscode, context, {
+      isDisposed: () => this.disposed,
+      onError: err => this.output.appendLine(`缩略图标题设置同步失败：${err.message}`),
+    });
     this.change = new vscode.EventEmitter();
     this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 15);
-    this.status.command = 'fpgaWorkbench.projectInfo';
+    this.status.command = 'fpgaWorkbench.openControlCenter';
     this.status.text = '$(circuit-board) FPGA: 选择工程';
     this.status.show();
     this.fileView = vscode.window.createTreeView('fpgaWorkbench.files', {treeDataProvider:{
@@ -121,19 +136,29 @@ class Workbench {
       ...[this.slangDiagnostics,selectionSub,hierVisSub,
         vscode.workspace.onDidSaveTextDocument?.(d=>{if(d?.uri?.scheme==='file' && this.constraintFiles.has(key(d.uri.fsPath))) this.updateConstraintDocument(d);})].filter(Boolean),
       vscode.workspace.onDidChangeTextDocument(e=>this.changedDocument(e.document)),
-      vscode.workspace.onDidOpenTextDocument(d=>this.changedDocument(d)),
+      vscode.workspace.onDidOpenTextDocument(d=>{this.changedDocument(d);this.syncLiveSlangTarget(d);this.publishSlangDiagnostics();}),
       vscode.workspace.onDidCloseTextDocument(d=>this.closedDocument(d)),
       vscode.workspace.onDidChangeConfiguration(e=> {
         if(['backend','slangPath','sourceEncoding','includeSimulation','extraIncludeDirs','extraDefines','watchFiles','nonProject.maxDepth','nonProject.maxFiles','nonProject.excludeDirs']
           .some(name=>e.affectsConfiguration(`fpgaWorkbench.${name}`))) this.scheduleRefresh();
-        if(e.affectsConfiguration('fpgaWorkbench.diagnostics.slang')) this.publishSlangDiagnostics();
+        if(e.affectsConfiguration('fpgaWorkbench.diagnostics.slang') || e.affectsConfiguration('fpgaWorkbench.diagnostics.slangScope') || e.affectsConfiguration('fpgaWorkbench.diagnostics.chineseHints')) {
+          this.syncLiveSlangTarget();
+          this.publishSlangDiagnostics();
+        }
         if(e.affectsConfiguration('fpgaWorkbench.constraints.portCodeLens')) this.codeLensChange.fire();
-        if(e.affectsConfiguration('fpgaWorkbench.minimap.commentHeaders') || e.affectsConfiguration('fpgaWorkbench.minimap.sectionHeaderFontSize')) {
+        if(this.minimapHeaders.affectsConfiguration(e)) {
           void this.syncMinimapCommentHeaders().catch(err=>this.output.appendLine(`缩略图标题设置同步失败：${err.message}`));
         }
       }),
       vscode.workspace.onDidChangeWorkspaceFolders(()=>this.fireTreeChange()),
-      vscode.window.onDidChangeActiveTextEditor(editor=>{void this.updateEditorContext();this.scheduleHierarchySync(editor || vscode.window.activeTextEditor);}),
+      vscode.window.onDidChangeActiveTextEditor(editor=>{
+        const currentEditor = editor || vscode.window.activeTextEditor;
+        this.syncActiveHdlEditor(currentEditor);
+        this.syncLiveSlangTarget(currentEditor?.document);
+        this.publishSlangDiagnostics();
+        void this.updateEditorContext();
+        this.scheduleHierarchySync(currentEditor);
+      }),
       vscode.languages.registerDefinitionProvider(selector,{provideDefinition:async(d,p,t)=> {
         const items=await this.definitions(d,p,t);
         if(t?.isCancellationRequested)return [];
@@ -145,7 +170,8 @@ class Workbench {
       ...[
         vscode.languages.registerHoverProvider?.(selector,{provideHover:(d,p,t)=>this.provideHdlHover(d,p,t)}),
         vscode.languages.registerHoverProvider?.(constraintSelector,{provideHover:(d,p,t)=>this.provideConstraintHover(d,p,t)}),
-        vscode.languages.registerCodeLensProvider?.(selector,{onDidChangeCodeLenses:this.codeLensChange.event,provideCodeLenses:(d,t)=>this.providePortCodeLenses(d,t)})
+        vscode.languages.registerCodeLensProvider?.(selector,{onDidChangeCodeLenses:this.codeLensChange.event,provideCodeLenses:(d,t)=>this.providePortCodeLenses(d,t)}),
+        vscode.languages.registerDocumentHighlightProvider?.([...selector,{language:'verilog'},{language:'systemverilog'},{language:'vhdl'}],{provideDocumentHighlights:(d,p,t)=>provideHdlDocumentHighlights(vscode,d,p,t)})
       ].filter(Boolean),
       {dispose:()=>this.dispose()});
   }
@@ -161,6 +187,7 @@ class Workbench {
     this.hierRoots = undefined;
     this.lastRevealedId = undefined;
     this.change.fire();
+    this.controlCenter?.refresh();
     if(this.project && this.hierView?.visible !== false) this.scheduleHierarchySync(vscode.window.activeTextEditor);
   }
   candidateText(uri) { return uri.scheme === 'file' && this.members.has(key(uri.fsPath)) ? (this.dirtyDocs.get(key(uri.fsPath))?.getText() ?? this.texts.get(key(uri.fsPath))) : undefined; }
@@ -177,10 +204,12 @@ class Workbench {
       const picked = await vscode.window.showOpenDialog({
         title:'选择 FPGA 工程文件',
         filters:{
-          'FPGA 工程 (.xpr, .lpf, .ldf, .prjx, .f)':['xpr','lpf','ldf','prjx','f'],
-          'Vivado (Xilinx) 工程 (.xpr)':['xpr'],
+          'FPGA 工程 (.xpr, .qpf, .qsf, .gprj, .lpf, .ldf, .prjx, .f)':['xpr','qpf','qsf','gprj','cst','lpf','ldf','prjx','f'],
+          'Vivado (Xilinx/AMD) 工程 (.xpr)':['xpr'],
+          'Quartus (Intel/Altera) 工程 (.qpf, .qsf)':['qpf','qsf'],
+          'Gowin (高云) 工程 (.gprj, .cst)':['gprj','cst'],
           'Diamond (Lattice) 工程 (.lpf, .ldf)':['lpf','ldf'],
-          'Libero (Microsemi) 工程 (.prjx)':['prjx'],
+          'Libero (Microchip) 工程 (.prjx)':['prjx'],
           'HDL 源码（非工程模式）':['v','sv','vh','svh','vhd','vhdl'],
           'All Files (按 Filelist 解析)':['*']
         },
@@ -413,10 +442,33 @@ class Workbench {
     });
     return this.project;
   }
+  async discoverAndSuggestProjects(revision = this.revision) {
+    if (!this.isCurrent(revision) || this.project || this.loadTarget || typeof fs.readdir !== 'function' || !this.controlCenter) return [];
+    const found = await this.controlCenter.discoverProjects(vscode.workspace.workspaceFolders, { readdir: fs.readdir });
+    if (!this.isCurrent(revision) || this.project || this.loadTarget || !found.length) return found;
+    this.status.text = `$(sparkle) FPGA: 发现 ${found[0].name}`;
+    this.status.tooltip = `发现 ${found[0].toolLabel} 工程：${found[0].path}\n点击打开中文快捷控制台一键加载`;
+    if (this.config().get('onboarding.autoDiscoverProjects', true) !== false && !this.context.workspaceState?.get('onboarding.dismissedDiscovery')) {
+      const actionLoad = `一键加载 ${found[0].name} (${found[0].toolLabel})`;
+      const actionGuide = '打开新手图文向导';
+      const actionDismiss = '不再提示';
+      const choice = await Promise.resolve(
+        vscode.window.showInformationMessage?.(`在当前工作区发现 FPGA 工程：${found[0].name}（${found[0].toolLabel}）。`, actionLoad, actionGuide, actionDismiss)
+      );
+      if (!this.isCurrent(revision) || this.project || this.loadTarget) return found;
+      if (choice === actionLoad) await this.selectProject(found[0].path);
+      else if (choice === actionGuide) await this.openWalkthrough();
+      else if (choice === actionDismiss) await this.context.workspaceState?.update?.('onboarding.dismissedDiscovery', true);
+    }
+    return found;
+  }
   async restore() {
     const revision = this.revision;
     const saved = this.context.workspaceState.get('project');
-    if(!saved) return;
+    if(!saved) {
+      await this.discoverAndSuggestProjects(revision);
+      return;
+    }
     const folder = vscode.workspace.workspaceFolders?.find(f=>f.uri.toString() === saved.workspaceUri) || vscode.workspace.workspaceFolders?.[0];
     const candidates = folder && saved.relativePath ? [path.resolve(folder.uri.fsPath,saved.relativePath),saved.absolutePath] : [saved.absolutePath];
     for(const p of candidates) {
@@ -458,7 +510,7 @@ class Workbench {
     const operation = async () => {
       if(!current()) return false;
       return vscode.window.withProgress({location:{viewId:'fpgaWorkbench.files'},title:'读取 FPGA 工程'},async()=> {
-        await this.backend.stop();
+        await Promise.all([this.backend.stop(), this.stopStandaloneBackend()]);
         if(!current()) return false;
         const project = await loadProject(xpr,{
           fileset,
@@ -518,6 +570,8 @@ class Workbench {
         }
         addConstraint(project.lpfPath);
         addConstraint(project.pdcPath);
+        addConstraint(project.qsfPath);
+        addConstraint(project.cstPath);
         const newConstraintFiles = new Set(constraintPaths.map(key));
         const constraintEntries = [];
         for(let i = 0; i < constraintPaths.length; i += 16) {
@@ -565,9 +619,10 @@ class Workbench {
         const mods = index.modules();
         const vhdlOnlyTop = effectiveTop && mods.some(m=>isVhdlMod(m) && sameModName(m.name,effectiveTop,true))
           && !mods.some(m=>!isVhdlMod(m) && m.name===effectiveTop);
-        try {await this.backend.start({context:this.context,project:{...project,top:vhdlOnlyTop ? undefined : effectiveTop},output:this.output,texts,onChange:()=>{if(current())this.refreshStatus();},onDiagnostics:()=>{if(current())this.publishSlangDiagnostics();}});}
+        try {await this.backend.start({context:this.context,project:{...project,top:vhdlOnlyTop ? undefined : effectiveTop},output:this.output,texts,liveDiagnostics:cfg.get('diagnostics.slang','off')!=='off',onChange:()=>{if(current())this.refreshStatus();},onDiagnostics:()=>{if(current())this.publishSlangDiagnostics();}});}
         catch(err) {if(current())this.output.appendLine(`语义服务未就绪，使用结构索引：${err.message}`);}
         if(!current()) {await this.backend.stop();return false;}
+        this.syncLiveSlangTarget();
         this.publishSlangDiagnostics();
         if(cfg.get('watchFiles')) this.installWatchers();
         this.refreshStatus();
@@ -603,7 +658,7 @@ class Workbench {
     this.disposeDocumentSymbols();
     this.project = undefined;this.loadTarget = undefined;
     ++this.sourceRevision;
-    this.index = new HdlIndex();this.constraints?.clear();this.constraintFiles.clear();this.slangDiagnostics?.clear();this.texts.clear();this.lineStartsCache.clear();this.dirtyDocs.clear();this.members.clear();
+    this.index = new HdlIndex();this.constraints?.clear();this.constraintFiles.clear();this.texts.clear();this.lineStartsCache.clear();this.dirtyDocs.clear();this.members.clear();
     this.hierRoots = undefined;this.selectedHierNode = undefined;this.lastRevealedId = undefined;
     this.status.text = '$(circuit-board) FPGA: 选择工程';this.status.tooltip = undefined;
     this.fileView.description = undefined;this.hierView.description = undefined;
@@ -611,6 +666,7 @@ class Workbench {
     void vscode.commands.executeCommand('setContext','fpgaWorkbench.nonProject',false);
     void this.updateEditorContext();
     this.change.fire();
+    this.controlCenter?.refresh();
     this.codeLensChange.fire();
   }
   async closeProject() {
@@ -626,6 +682,8 @@ class Workbench {
       ...['project','fileset','top'].map(name=>this.context.workspaceState.update(name,undefined)),
       this.enqueue(()=>this.backend.stop())
     ]);
+    this.syncLiveSlangTarget();
+    this.publishSlangDiagnostics();
   }
   refreshStatus() {
     if(!this.project) return;
@@ -645,7 +703,29 @@ class Workbench {
     this.fileView.description = `${this.project.sourceFiles.length} 个源文件`;
     this.fireTreeChange();
   }
-  async refresh() {if(this.loadTarget || this.project) await this.load(this.loadTarget || this.project.path); else await this.selectProject();}
+  async refresh() {
+    if(this.loadTarget || this.project) {
+      await this.load(this.loadTarget || this.project.path);
+      return;
+    }
+    let found;
+    if(typeof fs.readdir === 'function' && this.controlCenter) {
+      found = await this.controlCenter.discoverProjects(vscode.workspace.workspaceFolders,{readdir:fs.readdir});
+      if(!this.disposed && !this.project && !this.loadTarget && found.length) {
+        this.status.text = `$(sparkle) FPGA: 发现 ${found[0].name}`;
+        this.status.tooltip = `发现 ${found[0].toolLabel} 工程：${found[0].path}\n点击打开中文快捷控制台一键加载`;
+      }
+    }
+    const activeDoc = vscode.window.activeTextEditor?.document;
+    const hasStandalone = (activeDoc?.uri?.scheme === 'file' && isSlangHdl(activeDoc.uri.fsPath)) || Boolean(this.lastActiveHdlPath);
+    if(hasStandalone && this.config().get('diagnostics.slang','off') !== 'off') {
+      await this.stopStandaloneBackend();
+      this.syncLiveSlangTarget();
+      this.publishSlangDiagnostics();
+    }
+    this.controlCenter?.refresh();
+    if(!found?.length && !hasStandalone) await this.selectProject();
+  }
   scheduleRefresh() {
     const target=this.loadTarget || this.project?.path;
     const revision=this.revision;
@@ -663,6 +743,10 @@ class Workbench {
       this.project.lpfPath,
       this.project.prjxPath,
       this.project.pdcPath,
+      this.project.qpfPath,
+      this.project.qsfPath,
+      this.project.gprjPath,
+      this.project.cstPath,
       ...(this.project.ipReferences || []).map(ip=>ip.path).filter(Boolean)
     ].filter(Boolean);
     const configKeys = new Set(configPaths.map(key));
@@ -723,7 +807,7 @@ class Workbench {
         ? (relKey === rule.value || relKey.startsWith(`${rule.value}/`))
         : dirsInRoot.some(part => (process.platform === 'win32' ? part.toLowerCase() : part) === rule.value));
     };
-    const nonProjectExts = /\.(v|sv|vh|svh|vhd|vhdl|xdc|sdc|lpf|pdc|fdc|ndc|prf)$/i;
+    const nonProjectExts = /\.(v|sv|vh|svh|vhd|vhdl|xdc|sdc|lpf|pdc|fdc|ndc|prf|qsf|cst)$/i;
     const rootSegments = fsPath => {
       if(!isNonProject || !root) return undefined;
       const rel = path.relative(root,fsPath);
@@ -831,6 +915,11 @@ class Workbench {
   async closedDocument(doc) {
     if(doc.uri.scheme !== 'file') return;
     const docKey = key(doc.uri.fsPath);
+    if(this.lastActiveHdlPath && docKey === key(this.lastActiveHdlPath)) {
+      this.lastActiveHdlPath = undefined;
+      this.syncActiveHdlEditor();
+    }
+    this.publishSlangDiagnostics();
     if(this.constraintFiles.has(docKey) && !this.members.has(docKey)) {
       const revision=this.revision;
       try {const text=await readSource(doc.uri.fsPath,this.config().get('sourceEncoding','auto'));if(!this.isCurrent(revision) || !this.constraintFiles.has(docKey))return;this.setText(docKey,text);this.constraints?.update(doc.uri.fsPath,text);this.codeLensChange.fire();}
@@ -1516,7 +1605,7 @@ class Workbench {
     return this.resolveTopPort(ref.baseName).map(m => this.location(m.symbol));
   }
   async provideHdlHover(doc, pos, token) {
-    if(!this.project || !this.config().get('hover.enabled',true) || !HdlIndex.buildSymbolHover || doc?.uri?.scheme !== 'file' || token?.isCancellationRequested) return null;
+    if(!this.project || this.config().get('hover.enabled',false) !== true || !HdlIndex.buildSymbolHover || doc?.uri?.scheme !== 'file' || token?.isCancellationRequested) return null;
     const docKey = key(doc.uri.fsPath);
     if(!this.members.has(docKey)) return null;
     const revision = this.revision, text = doc.getText();
@@ -1580,7 +1669,7 @@ class Workbench {
     return this.toHover(res,text);
   }
   provideConstraintHover(doc, pos, token) {
-    if(!this.project || !this.config().get('hover.enabled',true) || !this.constraints || !HdlIndex.buildConstraintHover || doc?.uri?.scheme !== 'file' || token?.isCancellationRequested) return null;
+    if(!this.project || this.config().get('hover.enabled',false) !== true || !this.constraints || !HdlIndex.buildConstraintHover || doc?.uri?.scheme !== 'file' || token?.isCancellationRequested) return null;
     const docKey = key(doc.uri.fsPath);
     if(!this.constraintFiles.has(docKey)) return null;
     this.updateConstraintDocument(doc,true);
@@ -1636,12 +1725,156 @@ class Workbench {
     }
     return lenses;
   }
-  publishSlangDiagnostics() {
-    if(!this.slangDiagnostics) return;
+  syncActiveHdlEditor(editor = vscode.window.activeTextEditor) {
+    const fsPath = editor?.document?.uri?.scheme === 'file' ? editor.document.uri.fsPath : undefined;
+    if(fsPath && isSlangHdl(fsPath)) this.lastActiveHdlPath = path.resolve(fsPath);
+  }
+  async stopStandaloneBackend() {
+    this.standaloneTargetKey = '';
+    const sb = this.standaloneBackend;
+    this.standaloneBackend = undefined;
+    if(sb) await sb.stop();
+  }
+  syncLiveSlangTarget(docOverride) {
+    if(this.disposed) return;
+    this.syncActiveHdlEditor();
     const mode = this.config().get('diagnostics.slang','off');
-    this.slangDiagnostics.clear();
-    if(!this.project || mode === 'off') return;
-    const entries = this.backend.getDiagnostics?.() || [];
+    const live = mode !== 'off';
+    this.backend.setLiveDiagnostics?.(live);
+    this.standaloneBackend?.setLiveDiagnostics?.(live);
+    if(!live) {
+      if(this.standaloneBackend) void this.stopStandaloneBackend();
+      return;
+    }
+    const activeDoc = vscode.window.activeTextEditor?.document;
+    const candidateDoc = docOverride?.uri?.scheme === 'file' && isSlangHdl(docOverride.uri.fsPath)
+      ? docOverride
+      : (activeDoc?.uri?.scheme === 'file' && isSlangHdl(activeDoc.uri.fsPath) ? activeDoc : undefined);
+    if(this.project || this.loadTarget) {
+      if(this.standaloneBackend) void this.stopStandaloneBackend();
+      if(candidateDoc && this.backend.running) this.backend.syncExternalDocument?.(candidateDoc);
+      return;
+    }
+    if(!candidateDoc) return;
+    const fsPath = path.resolve(candidateDoc.uri.fsPath);
+    if(this.standaloneBackend?.running) {
+      this.standaloneBackend.syncExternalDocument?.(candidateDoc);
+      return;
+    }
+    if(!isSlangUnitHdl(fsPath)) return;
+    const targetKey = key(fsPath);
+    if(this.standaloneTargetKey === targetKey) return;
+    this.standaloneTargetKey = targetKey;
+    const sb = new SlangBackend();
+    this.standaloneBackend = sb;
+    const dirPath = path.dirname(fsPath);
+    void sb.start({
+      context:this.context,
+      project:{
+        name:path.basename(fsPath),
+        path:fsPath,
+        root:dirPath,
+        projectType:'standalone',
+        sourceFiles:[fsPath],
+        includeDirs:[dirPath],
+        defines:this.config().get('extraDefines',[]) || [],
+      },
+      output:this.output,
+      liveDiagnostics:true,
+      onChange:()=>{},
+      onDiagnostics:()=>{if(!this.disposed && this.standaloneBackend === sb) this.publishSlangDiagnostics();},
+    }).then(started => {
+      if(this.disposed || this.standaloneBackend !== sb || this.project || this.loadTarget || this.config().get('diagnostics.slang','off') === 'off') {
+        void sb.stop();
+        if(this.standaloneBackend === sb) {
+          this.standaloneBackend = undefined;
+          this.standaloneTargetKey = '';
+        }
+        return;
+      }
+      if(!started) {
+        this.standaloneTargetKey = '';
+        return;
+      }
+      const latestDoc = vscode.window.activeTextEditor?.document;
+      if(latestDoc?.uri?.scheme === 'file' && isSlangHdl(latestDoc.uri.fsPath)) sb.syncExternalDocument?.(latestDoc);
+      this.publishSlangDiagnostics();
+    }).catch(() => {
+      if(this.standaloneBackend === sb) {
+        this.standaloneBackend = undefined;
+        this.standaloneTargetKey = '';
+      }
+    });
+  }
+  deleteSlangUri(uri) {
+    if(!this.slangDiagnostics || !uri) return;
+    if(typeof this.slangDiagnostics.delete === 'function') this.slangDiagnostics.delete(uri);
+    else this.slangDiagnostics.set(uri,[]);
+  }
+  openHdlEditorKeys() {
+    const keys = new Set();
+    const addFsPath = fsPath => { if(fsPath && isSlangHdl(fsPath)) keys.add(key(fsPath)); };
+    for(const doc of vscode.workspace.textDocuments || []) if(doc?.uri?.scheme === 'file') addFsPath(doc.uri.fsPath);
+    for(const ed of vscode.window.visibleTextEditors || []) if(ed?.document?.uri?.scheme === 'file') addFsPath(ed.document.uri.fsPath);
+    const activeDoc = vscode.window.activeTextEditor?.document;
+    if(activeDoc?.uri?.scheme === 'file') addFsPath(activeDoc.uri.fsPath);
+    return keys;
+  }
+  projectIpContext() {
+    const ipNames = new Set(this.project?.ipNames || []);
+    const generatedFiles = new Set();
+    for(const ref of this.project?.ipReferences || []) {
+      if(ref?.path) ipNames.add(path.basename(ref.path,path.extname(ref.path)));
+      for(const art of ref?.artifactPaths || []) if(art) generatedFiles.add(art);
+    }
+    for(const f of this.project?.files || []) {
+      if(!f?.path) continue;
+      if(f.generated) generatedFiles.add(f.path);
+      if(/^\.(?:xci|xcix|xco|ip|qip|sip|qsys|ipx|sbx|lpc|cxf|cxz|ccz|ipc|mod)$/i.test(path.extname(f.path))) {
+        ipNames.add(path.basename(f.path,path.extname(f.path)));
+      }
+    }
+    return {ipNames,generatedFiles};
+  }
+  publishSlangDiagnostics() {
+    this.syncActiveHdlEditor();
+    const cfg = this.config();
+    const rawMode = cfg.get('diagnostics.slang','off');
+    const mode = rawMode === 'errors' || rawMode === 'all' ? rawMode : 'off';
+    const rawScope = cfg.get('diagnostics.slangScope','activeFile');
+    const scope = ['activeFile','openFiles','project'].includes(rawScope) ? rawScope : 'activeFile';
+    const chineseHints = cfg.get('diagnostics.chineseHints',true) !== false;
+    const activeDoc = vscode.window.activeTextEditor?.document;
+    const activeHdlFile = (activeDoc?.uri?.scheme === 'file' && isSlangHdl(activeDoc.uri.fsPath))
+      ? path.resolve(activeDoc.uri.fsPath)
+      : (this.lastActiveHdlPath || '');
+
+    if(mode === 'off') {
+      if(this.slangDiagnostics && this.publishedSlangByUri.size > 0) this.slangDiagnostics.clear();
+      this.publishedSlangByUri.clear();
+      this.lintView?.updateSlang?.({mode:'off',scope,activeFile:activeHdlFile,diagnostics:[]});
+      return;
+    }
+
+    const activeBackend = this.project
+      ? this.backend
+      : (this.standaloneBackend?.running ? this.standaloneBackend : undefined);
+    const entries = activeBackend?.getDiagnostics?.() || [];
+    const allowedKeys = new Set();
+    if(scope === 'activeFile') {
+      if(this.lastActiveHdlPath) allowedKeys.add(key(this.lastActiveHdlPath));
+      for(const ed of vscode.window.visibleTextEditors || []) {
+        const p = ed?.document?.uri?.scheme === 'file' ? ed.document.uri.fsPath : undefined;
+        if(p && isSlangHdl(p)) allowedKeys.add(key(p));
+      }
+    } else if(scope === 'openFiles') {
+      for(const k of this.openHdlEditorKeys()) allowedKeys.add(k);
+    } else {
+      for(const k of this.members) allowedKeys.add(k);
+      for(const k of this.openHdlEditorKeys()) allowedKeys.add(k);
+    }
+
+    const {ipNames,generatedFiles} = this.projectIpContext();
     const severityMap = {
       1:vscode.DiagnosticSeverity?.Error ?? 0,
       2:vscode.DiagnosticSeverity?.Warning ?? 1,
@@ -1652,128 +1885,166 @@ class Workbench {
       1:vscode.DiagnosticTag?.Unnecessary,
       2:vscode.DiagnosticTag?.Deprecated
     };
+
+    const nextByKey = new Map();
+    const lintDiagnostics = [];
+    const canConstructDiag = typeof vscode.Diagnostic === 'function';
+
     for(const [rawUri, items] of entries) {
       if(!rawUri || !items?.length) continue;
       let parsedUri;
       try { parsedUri = vscode.Uri.parse(rawUri); } catch { continue; }
       if(parsedUri?.scheme !== 'file') continue;
       const fsPath = uriToFsPath(parsedUri);
-      if(!fsPath || !this.members.has(key(fsPath))) continue;
+      if(!fsPath) continue;
+      const fileKey = key(fsPath);
+      if(!allowedKeys.has(fileKey)) continue;
       const filtered = mode === 'errors' ? items.filter(d => d?.severity === 1) : items;
-      if(!filtered.length || typeof vscode.Diagnostic !== 'function') continue;
+      if(!filtered.length) continue;
+      const sigParts = [];
       const converted = [];
       for(const item of filtered) {
         if(!item?.range?.start || !item?.range?.end) continue;
-        const range = new vscode.Range(
-          new vscode.Position(item.range.start.line,item.range.start.character),
-          new vscode.Position(item.range.end.line,item.range.end.character)
-        );
+        const rawMsg = item.message || '';
+        if(shouldSuppressIpDiagnostic({filePath:fsPath,message:rawMsg,ipNames,generatedFiles,activeFilePath:activeHdlFile})) continue;
         const sev = severityMap[item.severity] ?? severityMap[2];
-        const diag = new vscode.Diagnostic(range,item.message || '',sev);
-        diag.source = 'FPGA Workbench (slang)';
-        if(item.code !== undefined) diag.code = item.code;
-        if(Array.isArray(item.tags) && item.tags.length) {
-          const tags = item.tags.map(t => tagMap[t]).filter(t => t !== undefined);
+        const msg = appendChineseDiagnosticHint(rawMsg,{enabled:chineseHints});
+        const tags = Array.isArray(item.tags) && item.tags.length
+          ? item.tags.map(t => tagMap[t]).filter(t => t !== undefined)
+          : [];
+        sigParts.push([
+          item.range.start.line,item.range.start.character,
+          item.range.end.line,item.range.end.character,
+          sev,item.code ?? '',msg,tags
+        ]);
+        lintDiagnostics.push({
+          file:path.resolve(fsPath),
+          line:item.range.start.line,
+          column:item.range.start.character,
+          severity:item.severity === 1 ? 'error' : item.severity === 2 ? 'warning' : 'info',
+          code:item.code !== undefined ? String(item.code) : '',
+          message:msg
+        });
+        if(canConstructDiag) {
+          const range = new vscode.Range(
+            new vscode.Position(item.range.start.line,item.range.start.character),
+            new vscode.Position(item.range.end.line,item.range.end.character)
+          );
+          const diag = new vscode.Diagnostic(range,msg,sev);
+          diag.source = 'FPGA Workbench (slang)';
+          if(item.code !== undefined) diag.code = item.code;
           if(tags.length) diag.tags = tags;
+          converted.push(diag);
         }
-        converted.push(diag);
       }
-      if(converted.length) this.slangDiagnostics.set(vscode.Uri.file(fsPath),converted);
+      if(sigParts.length > 0 && canConstructDiag && this.slangDiagnostics) {
+        const sig = JSON.stringify(sigParts);
+        const prev = this.publishedSlangByUri.get(fileKey);
+        const uri = prev?.uri || vscode.Uri.file(fsPath);
+        if(!prev || prev.sig !== sig) this.slangDiagnostics.set(uri,converted);
+        nextByKey.set(fileKey, {uri, sig});
+      }
     }
+
+    if(this.slangDiagnostics) {
+      for(const [oldKey, prev] of [...this.publishedSlangByUri.entries()]) {
+        if(!nextByKey.has(oldKey)) {
+          this.deleteSlangUri(prev.uri);
+          this.publishedSlangByUri.delete(oldKey);
+        }
+      }
+      for(const [fileKey, entry] of nextByKey) this.publishedSlangByUri.set(fileKey, entry);
+    }
+
+    const activeKey = activeHdlFile ? key(activeHdlFile) : '';
+    lintDiagnostics.sort((a, b) => {
+      const aActive = activeKey && key(a.file) === activeKey ? 0 : 1;
+      const bActive = activeKey && key(b.file) === activeKey ? 0 : 1;
+      if(aActive !== bActive) return aActive - bActive;
+      const cmp = key(a.file).localeCompare(key(b.file));
+      return cmp !== 0 ? cmp : (a.line - b.line || a.column - b.column);
+    });
+    this.lintView?.updateSlang?.({mode,scope,activeFile:activeHdlFile,diagnostics:lintDiagnostics});
   }
   async configureSlangDiagnostics() {
     const cfg = this.config();
-    const current = cfg.get('diagnostics.slang','off');
+    const currentMode = cfg.get('diagnostics.slang','off');
+    const currentScope = cfg.get('diagnostics.slangScope','activeFile');
     const items = [
-      {label:'关闭',value:'off',description:'不输出内置 slang 实时诊断'},
-      {label:'仅错误',value:'errors',description:'仅在问题面板显示错误级诊断'},
-      {label:'全部诊断',value:'all',description:'显示错误、警告和其他诊断'}
+      {label:'关闭',value:'off',mode:'off',scope:currentScope,description:'不输出内置 slang 实时诊断'},
+      {label:'仅错误（当前文件，推荐）',value:'errors',mode:'errors',scope:'activeFile',description:'仅显示当前活动 HDL 文件的错误'},
+      {label:'全部诊断（当前文件）',value:'all',mode:'all',scope:'activeFile',description:'显示当前活动 HDL 文件的错误与警告'},
+      {label:'仅错误（已打开文件）',value:'errors:openFiles',mode:'errors',scope:'openFiles',description:'显示所有已打开 HDL 标签页的错误'},
+      {label:'全部诊断（已打开文件）',value:'all:openFiles',mode:'all',scope:'openFiles',description:'显示所有已打开 HDL 标签页的错误与警告'},
+      {label:'仅错误（全工程）',value:'errors:project',mode:'errors',scope:'project',description:'显示当前工程全部源文件的错误'},
+      {label:'全部诊断（全工程）',value:'all:project',mode:'all',scope:'project',description:'显示当前工程全部源文件的错误与警告'}
     ];
-    for(const item of items) if(item.value === current) item.description = `当前 · ${item.description}`;
-    const picked = await vscode.window.showQuickPick(items,{title:'内置 slang 实时诊断',placeHolder:'选择输出级别'});
+    for(const item of items) {
+      const isCurrent = item.mode === 'off'
+        ? currentMode === 'off'
+        : (item.mode === currentMode && item.scope === currentScope);
+      if(isCurrent) item.description = `当前 · ${item.description}`;
+    }
+    const picked = await vscode.window.showQuickPick(items,{title:'内置 slang 实时诊断',placeHolder:'一步选择诊断级别与文件范围'});
     if(!picked || this.disposed) return;
-    const scope = cfg.inspect?.('diagnostics.slang');
-    const target = scope?.workspaceValue !== undefined
+    const modeInspect = cfg.inspect?.('diagnostics.slang');
+    const modeTarget = modeInspect?.workspaceValue !== undefined
       ? vscode.ConfigurationTarget?.Workspace
       : vscode.ConfigurationTarget?.Global;
-    await cfg.update('diagnostics.slang',picked.value,target);
+    await cfg.update('diagnostics.slang',picked.mode,modeTarget);
+    if(picked.mode !== 'off' && picked.scope) {
+      const scopeInspect = cfg.inspect?.('diagnostics.slangScope');
+      const scopeTarget = (scopeInspect?.workspaceValue !== undefined || modeInspect?.workspaceValue !== undefined)
+        ? vscode.ConfigurationTarget?.Workspace
+        : vscode.ConfigurationTarget?.Global;
+      await cfg.update('diagnostics.slangScope',picked.scope,scopeTarget);
+    }
+    this.syncLiveSlangTarget();
     this.publishSlangDiagnostics();
-    return picked.value;
+    this.controlCenter?.refresh();
+    return picked.mode;
+  }
+  get minimapSyncing() {
+    return this.minimapHeaders?.syncing;
   }
   syncMinimapCommentHeaders() {
-    this.minimapSyncing = (this.minimapSyncing || Promise.resolve()).then(async () => {
-      if(this.disposed || !vscode.ConfigurationTarget) return;
-      const cfg = this.config();
-      const enabled = cfg.get('minimap.commentHeaders',true) !== false;
-      const rawSize = Number(cfg.get('minimap.sectionHeaderFontSize',EXTENSION_MINIMAP_FONT_SIZE));
-      const fontSize = Number.isFinite(rawSize) ? Math.min(24,Math.max(8,Math.round(rawSize))) : EXTENSION_MINIMAP_FONT_SIZE;
-      const chInspect = cfg.inspect?.('minimap.commentHeaders');
-      const szInspect = cfg.inspect?.('minimap.sectionHeaderFontSize');
-      const useWorkspace = chInspect?.workspaceValue !== undefined || szInspect?.workspaceValue !== undefined;
-      const clearScope = async (target, store) => {
-        if(!store?.get('minimapManaged')) return;
-        const prevSize = store.get('minimapManagedFontSize');
-        const prop = target === vscode.ConfigurationTarget.Workspace ? 'workspaceLanguageValue' : 'globalLanguageValue';
-        for(const languageId of MINIMAP_LANGUAGES) {
-          const langCfg = vscode.workspace.getConfiguration('editor.minimap',{languageId});
-          if(typeof langCfg?.inspect !== 'function' || typeof langCfg?.update !== 'function') return;
-          const rxVal = langCfg.inspect('markSectionHeaderRegex')?.[prop];
-          if(rxVal === DEFAULT_MINIMAP_MARK_REGEX || rxVal === FPGA_MINIMAP_MARK_REGEX) {
-            await langCfg.update('markSectionHeaderRegex',undefined,target,true);
-          }
-          const szVal = langCfg.inspect('sectionHeaderFontSize')?.[prop];
-          if(szVal === DEFAULT_MINIMAP_FONT_SIZE || szVal === EXTENSION_MINIMAP_FONT_SIZE || (prevSize !== undefined && szVal === prevSize)) {
-            await langCfg.update('sectionHeaderFontSize',undefined,target,true);
-          }
-        }
-        await store.update('minimapManaged',undefined);
-        await store.update('minimapManagedFontSize',undefined);
-      };
-      if(enabled && fontSize === EXTENSION_MINIMAP_FONT_SIZE) {
-        if(!this.context.globalState?.get('minimapManaged') && !this.context.workspaceState?.get('minimapManaged')) return;
-        await clearScope(vscode.ConfigurationTarget.Workspace,this.context.workspaceState);
-        await clearScope(vscode.ConfigurationTarget.Global,this.context.globalState);
-        return;
-      }
-      if(!useWorkspace && this.context.workspaceState?.get('minimapManaged')) {
-        await clearScope(vscode.ConfigurationTarget.Workspace,this.context.workspaceState);
-      }
-      const target = useWorkspace ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
-      const store = useWorkspace ? this.context.workspaceState : (this.context.globalState || this.context.workspaceState);
-      const prop = useWorkspace ? 'workspaceLanguageValue' : 'globalLanguageValue';
-      const prevSize = store?.get('minimapManagedFontSize');
-      const desiredRegex = enabled ? undefined : DEFAULT_MINIMAP_MARK_REGEX;
-      const desiredSize = enabled ? (fontSize === EXTENSION_MINIMAP_FONT_SIZE ? undefined : fontSize) : DEFAULT_MINIMAP_FONT_SIZE;
-      const probe = vscode.workspace.getConfiguration('editor.minimap',{languageId:MINIMAP_LANGUAGES[0]});
-      if(typeof probe?.inspect !== 'function' || typeof probe?.update !== 'function') return;
-      for(const languageId of MINIMAP_LANGUAGES) {
-        if(this.disposed) return;
-        const langCfg = vscode.workspace.getConfiguration('editor.minimap',{languageId});
-        const rxVal = langCfg.inspect('markSectionHeaderRegex')?.[prop];
-        if(rxVal !== desiredRegex && (rxVal === undefined || rxVal === DEFAULT_MINIMAP_MARK_REGEX || rxVal === FPGA_MINIMAP_MARK_REGEX)) {
-          await langCfg.update('markSectionHeaderRegex',desiredRegex,target,true);
-        }
-        const szVal = langCfg.inspect('sectionHeaderFontSize')?.[prop];
-        if(szVal !== desiredSize && (szVal === undefined || szVal === DEFAULT_MINIMAP_FONT_SIZE || szVal === EXTENSION_MINIMAP_FONT_SIZE || (prevSize !== undefined && szVal === prevSize))) {
-          await langCfg.update('sectionHeaderFontSize',desiredSize,target,true);
-        }
-      }
-      await store?.update('minimapManaged',true);
-      await store?.update('minimapManagedFontSize',desiredSize);
-    },() => {});
-    return this.minimapSyncing;
+    return this.minimapHeaders.sync();
   }
-  async toggleMinimapCommentHeaders() {
+  toggleMinimapCommentHeaders() {
+    return this.minimapHeaders.toggle();
+  }
+  configureMinimapCommentHeaders() {
+    return this.minimapHeaders.configure();
+  }
+  async toggleHover() {
+    if(this.disposed) return undefined;
     const cfg = this.config();
-    const next = !cfg.get('minimap.commentHeaders',true);
-    const scope = cfg.inspect?.('minimap.commentHeaders');
+    const next = cfg.get('hover.enabled',false) !== true;
+    const scope = cfg.inspect?.('hover.enabled');
     const target = scope?.workspaceValue !== undefined
       ? vscode.ConfigurationTarget?.Workspace
       : vscode.ConfigurationTarget?.Global;
-    await cfg.update('minimap.commentHeaders',next,target);
-    await this.syncMinimapCommentHeaders();
-    vscode.window.showInformationMessage(`缩略图注释放大已${next ? '开启' : '关闭'}。`);
+    await cfg.update('hover.enabled',next,target);
+    this.controlCenter?.refresh();
+    vscode.window.showInformationMessage?.(`信号与约束悬停提示已${next ? '开启' : '关闭'}。`);
     return next;
+  }
+  async togglePortCodeLens() {
+    if(this.disposed) return undefined;
+    const cfg = this.config();
+    const next = cfg.get('constraints.portCodeLens',false) !== true;
+    const scope = cfg.inspect?.('constraints.portCodeLens');
+    const target = scope?.workspaceValue !== undefined
+      ? vscode.ConfigurationTarget?.Workspace
+      : vscode.ConfigurationTarget?.Global;
+    await cfg.update('constraints.portCodeLens',next,target);
+    this.codeLensChange.fire();
+    this.controlCenter?.refresh();
+    vscode.window.showInformationMessage?.(`顶层端口管脚与时钟摘要已${next ? '开启' : '关闭'}。`);
+    return next;
+  }
+  async openWalkthrough() {
+    await vscode.commands.executeCommand('workbench.action.openWalkthrough','fpga-go.fpga-workbench#fpgaBeginner',false);
   }
   symbols(doc,token) {
     if(this.disposed || doc.uri.scheme!=='file' || !this.members.has(key(doc.uri.fsPath)) || token?.isCancellationRequested) return [];
@@ -1950,7 +2221,7 @@ class Workbench {
     const uri=await vscode.window.showSaveDialog({title:'导出工程源文件清单',defaultUri:vscode.Uri.file(path.join(this.project.root,`${this.project.name}-sources.f`)),filters:{Filelist:['f']}});
     if(!uri || !this.isCurrent(revision))return;
     const ipInputs=(this.project.ipReferences || []).flatMap(ip=>[ip.path,...(ip.artifactPaths || [])]).filter(Boolean);
-    const extraInputs=[this.project.ldfPath,this.project.lpfPath,this.project.prjxPath,this.project.pdcPath].filter(Boolean);
+    const extraInputs=[this.project.ldfPath,this.project.lpfPath,this.project.prjxPath,this.project.pdcPath,this.project.qpfPath,this.project.qsfPath,this.project.gprjPath,this.project.cstPath].filter(Boolean);
     const protectedKeys=new Set([this.project.path,...extraInputs,...this.project.files.map(f=>f.path).filter(Boolean),...ipInputs].map(key));
     if(protectedKeys.has(key(uri.fsPath)))throw new Error('导出路径指向工程输入文件，请选择其他文件名。');
     await vscode.workspace.fs.writeFile(uri,Buffer.from(filelist(this.project,path.dirname(uri.fsPath),{outputPath:uri.fsPath,top:this.top || this.project.top}),'utf8'));
@@ -1974,10 +2245,13 @@ class Workbench {
       this.output.appendLine(`\n模式：非工程模式（${p.nonProjectMode === 'file' ? '源文件入口' : '目录扫描'}）\n扫描范围：${p.root}${entryLine}${boundaryLine}${scopeLine}\n顶层：${this.top || p.top || '自动'}\n后端：${this.backend.status || (this.backend.running?'slang':'结构索引')}\n源文件：${p.sourceFiles.length}\ninclude：${p.includeDirs.join('; ')}\n宏定义：${p.defines.join('; ')}`);
       for(const f of vscode.workspace.workspaceFolders || [])this.output.appendLine(`工作区 ${f.name} → 目录：${slash(path.relative(f.uri.fsPath,p.root)) || '.'}`);
     } else {
-      const toolLabel = p.projectType === 'lattice' ? 'Diamond' : p.projectType === 'libero' ? 'Libero' : 'Vivado';
-      this.output.appendLine(`\n工程：${p.name}\n工程文件：${p.path}\n根目录：${p.root}\n器件：${p.part || '未知'}\n${toolLabel}：${p.vivadoVersion || '未知'}\n顶层：${this.top || p.top || '自动'}\n后端：${this.backend.status || (this.backend.running?'slang':'结构索引')}\n源文件：${p.sourceFiles.length}\ninclude：${p.includeDirs.join('; ')}\n宏定义：${p.defines.join('; ')}`);
+      const toolLabel = projectToolLabel(p);
+      const rec = recommendedEncodingForProject(p);
+      this.output.appendLine(`\n工程：${p.name}\n工程文件：${p.path}\n根目录：${p.root}\n器件：${p.part || '未知'}\n${toolLabel}：${p.vivadoVersion || '未知'}\n推荐编码：${rec.label}（${rec.reason}）\n顶层：${this.top || p.top || '自动'}\n后端：${this.backend.status || (this.backend.running?'slang':'结构索引')}\n源文件：${p.sourceFiles.length}\ninclude：${p.includeDirs.join('; ')}\n宏定义：${p.defines.join('; ')}`);
       if(p.projectType==='lattice' && p.lpf)this.output.appendLine(`LPF 约束：${p.lpfPath || p.path}（LOCATE ${p.lpf.locates.length}，IOBUF ${p.lpf.iobufs.length}，FREQUENCY ${p.lpf.frequencies.length}）`);
       if(p.projectType==='libero' && p.pdc)this.output.appendLine(`PDC 约束：${p.pdcPath}（IO ${p.pdc.ios.length}，Bank ${p.pdc.iobanks.length}）`);
+      if(p.projectType==='quartus' && p.qsfPath)this.output.appendLine(`QSF 约束：${p.qsfPath}`);
+      if(p.projectType==='gowin' && p.cstPath)this.output.appendLine(`CST 约束：${p.cstPath}`);
       for(const f of vscode.workspace.workspaceFolders || [])this.output.appendLine(`工作区 ${f.name} → XPR：${slash(path.relative(f.uri.fsPath,p.path))}`);
     }
     for(const w of p.warnings)this.output.appendLine(`提示：${w}`);
@@ -1990,7 +2264,14 @@ class Workbench {
     this.disposed=true;++this.revision;
     this.candidates.dispose();
     this.codeLensChange.dispose();
+    if(this.slangDiagnostics && this.publishedSlangByUri.size > 0) this.slangDiagnostics.clear();
+    this.publishedSlangByUri.clear();
     this.slangDiagnostics?.dispose();
+    this.minimapHeaders?.dispose();
+    this.cursorGuides?.dispose();
+    this.encodingGuard?.dispose();
+    this.controlCenter?.dispose();
+    this.autoCloseBlocks?.dispose();
     this.highlighting?.dispose();
     const lintingStopped = this.linting?.dispose();
     this.lintView?.dispose();
@@ -1998,7 +2279,7 @@ class Workbench {
     this.dirtyDocs.clear();
     this.lineStartsCache.clear();
     this.disposeDocumentSymbols();
-    return this.enqueue(async()=>{await Promise.all([this.backend.stop(),lintingStopped]);});
+    return this.enqueue(async()=>{await Promise.all([this.backend.stop(),this.stopStandaloneBackend(),lintingStopped]);});
   }
 }
 
@@ -2017,14 +2298,85 @@ function activate(context) {
   }));
   const lintView = new LintView(vscode);
   app.lintView = lintView;
-  const linting = new HdlLinter(vscode, () => app.project, {state: context.workspaceState,onDidChange:snapshot=>lintView.update(snapshot)});
+  let controlCenter;
+  const linting = new HdlLinter(vscode, () => app.project, {
+    state: context.workspaceState,
+    onDidChange: snapshot => {
+      lintView.update(snapshot);
+      controlCenter?.setLintSnapshot(snapshot);
+    },
+  });
   app.linting = linting;
-  context.subscriptions.push(linting,lintView);
+  const cursorGuides = new CursorGuides(vscode);
+  app.cursorGuides = cursorGuides;
+  const encodingGuard = new EncodingGuard(vscode, () => app.project, {
+    onError: err => app.output.appendLine(`编码检查失败：${err.message}`),
+  });
+  app.encodingGuard = encodingGuard;
+  controlCenter = new ControlCenterView(vscode, {
+    getProject: () => app.project,
+    getTop: () => app.top || app.project?.top,
+    getLintSnapshot: () => linting.getSnapshot?.(),
+  });
+  app.controlCenter = controlCenter;
+  const hdlCompletion = new HdlCompletionProvider(vscode, () => ({
+    index: app.index,
+    project: app.project,
+    dirtyDocs: app.dirtyDocs,
+    texts: app.texts,
+  }));
+  const constraintCompletion = new ConstraintCompletionProvider(vscode, () => {
+    app.flushDirtyDocuments();
+    return extractTopPorts({
+      topModules: app.topModules(),
+      texts: app.texts,
+      dirtyDocs: app.dirtyDocs,
+    });
+  });
+  const autoCloseBlocks = new AutoCloseBlocks(vscode);
+  app.autoCloseBlocks = autoCloseBlocks;
+  const editingTools = new EditingTools(vscode, {
+    getContext: () => ({ index: app.index, project: app.project, dirtyDocs: app.dirtyDocs, texts: app.texts }),
+    getProject: () => app.project,
+    getIndex: () => app.index,
+    getRecommendedEncoding: () => recommendedEncodingForProject(app.project),
+    encodeText,
+    readSource: file => readSource(file, app.config().get('sourceEncoding', 'auto')),
+  });
+  app.editingTools = editingTools;
+  const hdlCompSub = vscode.languages.registerCompletionItemProvider?.(selector, hdlCompletion, ...HDL_COMPLETION_TRIGGER_CHARS);
+  const cstCompSub = vscode.languages.registerCompletionItemProvider?.(constraintSelector, constraintCompletion, ...CONSTRAINT_COMPLETION_TRIGGER_CHARS);
+  context.subscriptions.push(
+    linting,
+    lintView,
+    cursorGuides,
+    encodingGuard,
+    controlCenter,
+    autoCloseBlocks,
+    ...[hdlCompSub, cstCompSub].filter(Boolean)
+  );
   const commands={selectProject:u=>app.selectProject(u),openNonProject:u=>app.openNonProject(u),setNonProjectScope:()=>app.setNonProjectScope(),switchProject:u=>app.selectProject(typeof u === 'string' || (u?.scheme === 'file' && typeof u.fsPath === 'string') ? u : undefined),closeProject:()=>app.closeProject(),refresh:()=>app.refresh(),selectFileset:()=>app.chooseFileset(),selectTop:()=>app.chooseTop(),exportFilelist:()=>app.exportFilelist(),openFilelistSkill:()=>app.openFilelistSkill(),projectInfo:()=>app.info(),peekDefinition:()=>app.navigate(true),gotoDefinition:()=>app.navigate(false),parentConnections:()=>app.findReferences(),openLocation:(l,id)=>app.openLocation(l,id),openHierarchy:(p,id)=>app.openHierarchy(p,id)};
   commands.copyInstantiation = resource => app.copyInstantiation(resource);
   commands.insertInstantiation = () => app.insertInstantiation();
   commands.configureSlangDiagnostics = () => app.configureSlangDiagnostics();
   commands.toggleMinimapCommentHeaders = () => app.toggleMinimapCommentHeaders();
+  commands.configureMinimapCommentHeaders = () => app.configureMinimapCommentHeaders();
+  commands.toggleCursorGuides = () => cursorGuides.toggle();
+  commands.configureCursorGuides = () => cursorGuides.configure();
+  commands.configureColorColumns = () => cursorGuides.configureColorColumns();
+  commands.toggleCursorRuler = () => cursorGuides.toggleRuler();
+  commands.toggleHover = () => app.toggleHover();
+  commands.togglePortCodeLens = () => app.togglePortCodeLens();
+  commands.openControlCenter = () => controlCenter.openQuickMenu();
+  commands.openWalkthrough = () => app.openWalkthrough();
+  commands.encodingAdvice = () => encodingGuard.showEncodingAdvice();
+  commands.enableAutoGuessEncoding = () => encodingGuard.enableAutoGuessEncoding();
+  commands.createModule = resource => editingTools.createModule(resource);
+  commands.generateTestbench = resource => editingTools.generateTestbench(resource);
+  commands.alignCode = () => editingTools.alignCode();
+  commands.declareInstanceWires = () => editingTools.declareInstanceWires();
+  commands.jumpToMatchingBlock = () => jumpToMatchingBlock(vscode);
+  commands.selectMatchingBlock = () => selectMatchingBlock(vscode);
   for(const [name,handler] of Object.entries(commands)) context.subscriptions.push(vscode.commands.registerCommand(`fpgaWorkbench.${name}`,async(...args)=>{try{return await handler(...args);}catch(e){app.report(e);}}));
   context.subscriptions.push(vscode.commands.registerCommand('fpgaWorkbench.runLint',()=>linting.run()),
     vscode.commands.registerCommand('fpgaWorkbench.showLintOutput',()=>linting.showOutput()),
@@ -2034,8 +2386,10 @@ function activate(context) {
     vscode.commands.registerCommand('fpgaWorkbench.selectLintTool',()=>linting.selectTool()),
     vscode.commands.registerCommand('fpgaWorkbench.selectManualLintTool',()=>linting.selectManualTool()));
   void app.syncMinimapCommentHeaders().catch(e=>app.output.appendLine(`缩略图标题设置同步失败：${e.message}`));
-  void app.restore().catch(e=>app.report(e));
-  return {workbench:app,highlighting,linting,lintView};
+  app.syncLiveSlangTarget();
+  app.publishSlangDiagnostics();
+  app.restoring = app.restore().catch(e=>app.report(e));
+  return {workbench:app,highlighting,linting,lintView,cursorGuides,controlCenter,encodingGuard,editingTools,hdlCompletion,constraintCompletion,autoCloseBlocks};
 }
 async function deactivate() {if(active)await active.dispose();}
 module.exports={activate,deactivate};

@@ -8,7 +8,7 @@ const portTypes = new Set(('wire wand wor tri tri0 tri1 triand trior trireg uwir
   'reg logic bit byte shortint int longint integer time real realtime shortreal var').split(' '));
 
 function word(token) {
-  return token && !token.escaped ? token.lower ?? token.value : '';
+  return token && !token.escaped ? (token.lower ?? token.value).toLowerCase() : '';
 }
 
 function named(token) {
@@ -335,6 +335,411 @@ function commentText(text) {
   return (text || '').split(/\r\n?|\n/).map(line => line.trim()).join(' ');
 }
 
+const verilogScalarTypes = new Set((
+  'wire wand wor tri tri0 tri1 triand trior trireg uwire supply0 supply1 reg logic bit'
+).split(' '));
+const verilogFixedIntWidths = new Map([
+  ['byte', 8],
+  ['shortint', 16],
+  ['int', 32],
+  ['integer', 32],
+  ['longint', 64]
+]);
+const verilogNonBitVectorRe = /\b(?:real|realtime|shortreal|string|event|chandle)\b/i;
+const vhdlScalarTypes = new Set(['std_logic', 'std_ulogic', 'bit', 'boolean']);
+
+function parseHdlIntLiteral(raw, isVhdl) {
+  const s = raw.replace(/_/g, '').trim();
+  if (/^\d+$/.test(s)) {
+    const val = Number(s);
+    return Number.isSafeInteger(val) ? val : null;
+  }
+  if (!isVhdl) {
+    const based = /^(?:\d+)?'[sS]?([bBoOdDhH])([0-9a-fA-F]+)$/.exec(s);
+    if (based) {
+      const radix = { b: 2, o: 8, d: 10, h: 16 }[based[1].toLowerCase()];
+      const digits = based[2];
+      const validRe = radix === 2 ? /^[01]+$/ : radix === 8 ? /^[0-7]+$/ : radix === 10 ? /^\d+$/ : /^[0-9a-fA-F]+$/;
+      if (!validRe.test(digits)) return null;
+      const val = Number.parseInt(digits, radix);
+      return Number.isSafeInteger(val) ? val : null;
+    }
+  } else {
+    const vhdlBased = /^(\d+)#([0-9a-fA-F]+)#$/.exec(s);
+    if (vhdlBased) {
+      const radix = Number(vhdlBased[1]);
+      if (radix < 2 || radix > 16) return null;
+      const val = Number.parseInt(vhdlBased[2], radix);
+      if (Number.isNaN(val) || !Number.isSafeInteger(val)) return null;
+      return val;
+    }
+  }
+  return null;
+}
+
+function tokenizeIntExpr(expr, isVhdl) {
+  const tokens = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (/\s/.test(ch)) { i++; continue; }
+    if (expr.startsWith('**', i) || expr.startsWith('<<', i) || expr.startsWith('>>', i)) {
+      tokens.push({ kind: 'op', value: expr.slice(i, i + 2) });
+      i += 2;
+      continue;
+    }
+    if ('+-*/%(),'.includes(ch)) {
+      tokens.push({ kind: 'op', value: ch });
+      i++;
+      continue;
+    }
+    if (!isVhdl && (/[0-9]/.test(ch) || ch === '\'')) {
+      const m = /^(?:\d[\d_]*)?'[sS]?[bBoOdDhH][0-9a-fA-F_xXzZ?]+|^\d[\d_]*/.exec(expr.slice(i));
+      if (!m) return null;
+      tokens.push({ kind: 'num', value: m[0] });
+      i += m[0].length;
+      continue;
+    }
+    if (isVhdl && /[0-9]/.test(ch)) {
+      const m = /^\d+#[0-9a-fA-F_]+#|^\d[\d_]*/.exec(expr.slice(i));
+      if (!m) return null;
+      tokens.push({ kind: 'num', value: m[0] });
+      i += m[0].length;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const m = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(expr.slice(i));
+      if (!m) return null;
+      tokens.push({ kind: 'id', value: m[0] });
+      i += m[0].length;
+      continue;
+    }
+    return null;
+  }
+  return tokens;
+}
+
+function clog2Int(n) {
+  if (!Number.isSafeInteger(n) || n < 0) return null;
+  if (n <= 1) return 0;
+  let bits = 0;
+  let v = n - 1;
+  while (v > 0) {
+    v = Math.floor(v / 2);
+    bits++;
+  }
+  return bits;
+}
+
+function evaluateIntExpr(expr, paramMap, isVhdl = false) {
+  const trimmed = (expr || '').trim();
+  if (!trimmed) return null;
+  const tokens = tokenizeIntExpr(trimmed, isVhdl);
+  if (!tokens || !tokens.length) return null;
+  let pos = 0;
+
+  function parseAddSub() {
+    let left = parseShift();
+    if (left === null) return null;
+    while (pos < tokens.length && (tokens[pos].value === '+' || tokens[pos].value === '-')) {
+      const op = tokens[pos++].value;
+      const right = parseShift();
+      if (right === null) return null;
+      left = op === '+' ? left + right : left - right;
+      if (!Number.isSafeInteger(left)) return null;
+    }
+    return left;
+  }
+
+  function parseShift() {
+    let left = parseMulDiv();
+    if (left === null) return null;
+    while (pos < tokens.length && (tokens[pos].value === '<<' || tokens[pos].value === '>>')) {
+      const op = tokens[pos++].value;
+      const right = parseMulDiv();
+      if (right === null || right < 0 || right > 30) return null;
+      left = op === '<<' ? left * (2 ** right) : Math.floor(left / (2 ** right));
+      if (!Number.isSafeInteger(left)) return null;
+    }
+    return left;
+  }
+
+  function parseMulDiv() {
+    let left = parsePower();
+    if (left === null) return null;
+    while (pos < tokens.length && ['*', '/', '%'].includes(tokens[pos].value)) {
+      const op = tokens[pos++].value;
+      const right = parsePower();
+      if (right === null) return null;
+      if ((op === '/' || op === '%') && right === 0) return null;
+      if (op === '*') left = left * right;
+      else if (op === '/') left = Math.trunc(left / right);
+      else left = left % right;
+      if (!Number.isSafeInteger(left)) return null;
+    }
+    return left;
+  }
+
+  function parsePower() {
+    const base = parseUnary();
+    if (base === null) return null;
+    if (pos < tokens.length && tokens[pos].value === '**') {
+      pos++;
+      const exp = parsePower();
+      if (exp === null || exp < 0 || exp > 30) return null;
+      const val = base ** exp;
+      return Number.isSafeInteger(val) ? val : null;
+    }
+    return base;
+  }
+
+  function parseUnary() {
+    if (pos < tokens.length && (tokens[pos].value === '+' || tokens[pos].value === '-')) {
+      const op = tokens[pos++].value;
+      const inner = parseUnary();
+      if (inner === null) return null;
+      return op === '-' ? -inner : inner;
+    }
+    return parsePrimary();
+  }
+
+  function parsePrimary() {
+    const tok = tokens[pos];
+    if (!tok) return null;
+    if (tok.kind === 'num') {
+      pos++;
+      return parseHdlIntLiteral(tok.value, isVhdl);
+    }
+    if (tok.kind === 'op' && tok.value === '(') {
+      pos++;
+      const inner = parseAddSub();
+      if (inner === null || tokens[pos]?.value !== ')') return null;
+      pos++;
+      return inner;
+    }
+    if (tok.kind === 'id') {
+      pos++;
+      const fnLower = tok.value.toLowerCase();
+      if (tokens[pos]?.value === '(') {
+        pos++;
+        const args = [];
+        if (tokens[pos]?.value !== ')') {
+          while (true) {
+            const arg = parseAddSub();
+            if (arg === null) return null;
+            args.push(arg);
+            if (tokens[pos]?.value === ',') { pos++; continue; }
+            break;
+          }
+        }
+        if (tokens[pos]?.value !== ')') return null;
+        pos++;
+        if (fnLower === '$clog2' && args.length === 1) return clog2Int(args[0]);
+        if (fnLower === 'max' && args.length === 2) return Math.max(args[0], args[1]);
+        if (fnLower === 'min' && args.length === 2) return Math.min(args[0], args[1]);
+        return null;
+      }
+      const key = isVhdl ? fnLower : tok.value;
+      return paramMap.has(key) ? paramMap.get(key) : null;
+    }
+    return null;
+  }
+
+  const result = parseAddSub();
+  return pos === tokens.length && Number.isSafeInteger(result) ? result : null;
+}
+
+function buildParameterValueMap(parameters = [], isVhdl = false) {
+  const map = new Map();
+  for (const param of parameters || []) {
+    if (!param?.name || param.defaultValue === undefined || param.defaultValue === '') continue;
+    const val = evaluateIntExpr(String(param.defaultValue), map, isVhdl);
+    if (val !== null) {
+      const key = isVhdl && !param.escaped ? param.name.toLowerCase() : param.name;
+      map.set(key, val);
+    }
+  }
+  return map;
+}
+
+function extractBalancedBrackets(text) {
+  const groups = [];
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text[i])) i++;
+    if (i >= text.length) break;
+    if (text[i] !== '[') return null;
+    let depth = 0;
+    const start = i + 1;
+    while (i < text.length) {
+      if (text[i] === '[') depth++;
+      else if (text[i] === ']') {
+        depth--;
+        if (depth === 0) break;
+      }
+      i++;
+    }
+    if (depth !== 0) return null;
+    groups.push(text.slice(start, i));
+    i++;
+  }
+  return groups;
+}
+
+function splitTopLevelColon(inner) {
+  let depth = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '(' || ch === '[') depth++;
+    else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ch === ':') return [inner.slice(0, i), inner.slice(i + 1)];
+  }
+  return null;
+}
+
+function baseVerilogElementBits(typeText) {
+  if (verilogNonBitVectorRe.test(typeText)) return null;
+  const cleaned = typeText
+    .toLowerCase()
+    .replace(/\b(?:var|signed|unsigned|const)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || verilogScalarTypes.has(cleaned)) return 1;
+  if (verilogFixedIntWidths.has(cleaned)) return verilogFixedIntWidths.get(cleaned);
+  return null;
+}
+
+function resolveVhdlBitWidth(port, paramMap) {
+  const rawType = commentText(port?.typeText || '').trim();
+  let rawRange = commentText(port?.rangeText || '').trim();
+  let baseType = rawType;
+  if (!rawRange) {
+    const parenIdx = rawType.indexOf('(');
+    if (parenIdx > 0 && rawType.endsWith(')')) {
+      baseType = rawType.slice(0, parenIdx).trim();
+      rawRange = rawType.slice(parenIdx).trim();
+    }
+  }
+  const simpleType = baseType.split('.').at(-1).trim().toLowerCase();
+  if (!rawRange) {
+    return vhdlScalarTypes.has(simpleType) ? '1bit' : '';
+  }
+  if (!rawRange.startsWith('(') || !rawRange.endsWith(')')) return '';
+
+  const inner = rawRange.slice(1, -1).trim();
+  let depth = 0;
+  let splitMatch = null;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    else if (depth === 0) {
+      const m = /^(downto|to)\b/i.exec(inner.slice(i));
+      if (m && (i === 0 || /[\s)]/.test(inner[i - 1]))) {
+        splitMatch = { dir: m[1].toLowerCase(), left: inner.slice(0, i), right: inner.slice(i + m[1].length) };
+        break;
+      }
+    }
+  }
+  if (!splitMatch) return '';
+  const a = evaluateIntExpr(splitMatch.left, paramMap, true);
+  const b = evaluateIntExpr(splitMatch.right, paramMap, true);
+  if (a === null || b === null) return '';
+  if ((splitMatch.dir === 'downto' && a < b) || (splitMatch.dir === 'to' && a > b)) return '';
+  const width = Math.abs(a - b) + 1;
+  return width > 0 && width <= 1_000_000 ? `${width}bit` : '';
+}
+
+function resolvePortBitWidth(port, parameters = [], isVhdl = false) {
+  if (!port) return '';
+  const paramMap = buildParameterValueMap(parameters, isVhdl);
+  if (isVhdl) return resolveVhdlBitWidth(port, paramMap);
+
+  const dir = String(port.direction || '').trim().toLowerCase();
+  const typeText = commentText(port.typeText || '');
+  if (dir === 'interface' || dir === 'ref' || verilogNonBitVectorRe.test(typeText)) return '';
+
+  const elemBits = baseVerilogElementBits(typeText);
+  const fullRange = commentText(port.rangeText || '').trim();
+  if (!fullRange) {
+    return elemBits !== null ? `${elemBits}bit` : '';
+  }
+  if (elemBits === null) return '';
+
+  const explicitUnpacked = commentText(port.unpackedRangeText || '').trim();
+  let packedText = fullRange;
+  let unpackedText = '';
+  if (explicitUnpacked && fullRange.endsWith(explicitUnpacked)) {
+    packedText = fullRange.slice(0, fullRange.length - explicitUnpacked.length).trim();
+    unpackedText = explicitUnpacked;
+  }
+
+  let packedGroups = packedText ? extractBalancedBrackets(packedText) : [];
+  let unpackedGroups = unpackedText ? extractBalancedBrackets(unpackedText) : [];
+  if (packedGroups === null || unpackedGroups === null) return '';
+
+  // If unpackedRangeText was not supplied separately, trailing `[size]` brackets without `:` are unpacked
+  if (!explicitUnpacked && packedGroups.length > 0) {
+    let splitAt = packedGroups.length;
+    while (splitAt > 0 && splitTopLevelColon(packedGroups[splitAt - 1]) === null) {
+      splitAt--;
+    }
+    if (splitAt < packedGroups.length) {
+      unpackedGroups = packedGroups.slice(splitAt);
+      packedGroups = packedGroups.slice(0, splitAt);
+    }
+  }
+
+  let totalBits = elemBits;
+  for (const grp of packedGroups) {
+    const pair = splitTopLevelColon(grp);
+    if (!pair) return '';
+    const msb = evaluateIntExpr(pair[0], paramMap, false);
+    const lsb = evaluateIntExpr(pair[1], paramMap, false);
+    if (msb === null || lsb === null) return '';
+    const dim = Math.abs(msb - lsb) + 1;
+    if (dim <= 0 || dim > 1_000_000) return '';
+    totalBits *= dim;
+    if (totalBits > 1_000_000) return '';
+  }
+
+  if (!unpackedGroups.length) {
+    return `${totalBits}bit`;
+  }
+
+  const unpackedCounts = [];
+  for (const uGrp of unpackedGroups) {
+    const pair = splitTopLevelColon(uGrp);
+    if (pair) {
+      const a = evaluateIntExpr(pair[0], paramMap, false);
+      const b = evaluateIntExpr(pair[1], paramMap, false);
+      if (a === null || b === null) return `${totalBits}bit`;
+      const cnt = Math.abs(a - b) + 1;
+      if (cnt <= 0 || cnt > 1_000_000) return `${totalBits}bit`;
+      unpackedCounts.push(cnt);
+    } else {
+      const size = evaluateIntExpr(uGrp, paramMap, false);
+      if (size === null || size <= 0 || size > 1_000_000) return `${totalBits}bit`;
+      unpackedCounts.push(size);
+    }
+  }
+  return `${totalBits}bit×${unpackedCounts.join('×')}`;
+}
+
+function formatVerilogPortComment(row, directionWidth, typeWidth, widthColWidth) {
+  const slots = [];
+  if (directionWidth > 0) slots.push({ text: row.direction || '', width: directionWidth });
+  if (typeWidth > 0) slots.push({ text: row.typeText || '', width: typeWidth });
+  if (widthColWidth > 0) slots.push({ text: row.widthText || '', width: widthColWidth });
+  if (row.rangeText) slots.push({ text: row.rangeText, width: 0 });
+  while (slots.length && !slots.at(-1).text) slots.pop();
+  return slots.map((slot, idx) => (
+    idx < slots.length - 1 && slot.width > 0 && slot.text.length <= 80
+      ? slot.text.padEnd(slot.width)
+      : slot.text
+  )).join(' ');
+}
+
 function formatInstantiation(template, options = {}) {
   const vhdl = options.targetLanguage === 'vhdl';
   const snippet = options.snippet === true;
@@ -351,9 +756,13 @@ function formatInstantiation(template, options = {}) {
   }));
   const ports = template.ports.map(p => ({
     name: id(p), value: id(p), direction: commentText(p.direction),
-    typeText: commentText(p.typeText), rangeText: commentText(p.rangeText)
+    typeText: commentText(p.typeText),
+    widthText: comments ? resolvePortBitWidth(p, template.parameters, !!template.vhdl) : '',
+    rangeText: commentText(p.rangeText)
   }));
-  const directionWidth = alignmentWidth(ports, 'direction'), typeWidth = alignmentWidth(ports, 'typeText');
+  const directionWidth = alignmentWidth(ports, 'direction');
+  const typeWidth = alignmentWidth(ports, 'typeText');
+  const widthColWidth = alignmentWidth(ports, 'widthText');
   const lines = [];
 
   function appendAssociations(rows, portMap) {
@@ -362,11 +771,15 @@ function formatInstantiation(template, options = {}) {
       const comma = i < rows.length - 1 ? ',' : '';
       let comment = '';
       if (portMap && comments) {
-        const type = row.typeText || '', range = row.rangeText || '';
-        const detail = template.vhdl && range.startsWith('(') ? type + range :
-          [range ? type.padEnd(typeWidth) : type, range].filter(Boolean).join(' ');
-        const direction = row.direction || '';
-        comment = (detail ? direction.padEnd(directionWidth) + ' ' + detail : direction).trim();
+        if (template.vhdl) {
+          const type = row.typeText || '', range = row.rangeText || '', width = row.widthText || '';
+          const typeAndRange = range.startsWith('(') ? type + range : [type, range].filter(Boolean).join(' ');
+          const detail = [typeAndRange, width].filter(Boolean).join(' ');
+          const direction = row.direction || '';
+          comment = (detail ? direction.padEnd(directionWidth) + ' ' + detail : direction).trim();
+        } else {
+          comment = formatVerilogPortComment(row, directionWidth, typeWidth, widthColWidth);
+        }
       }
       const formal = row.name.padEnd(formalWidth);
       const association = row.value + comma;
@@ -403,4 +816,4 @@ function formatInstantiation(template, options = {}) {
   return lines.map(line => indent + line).join('\n');
 }
 
-module.exports = { extractModuleTemplates, formatInstantiation };
+module.exports = { extractModuleTemplates, formatInstantiation, resolvePortBitWidth };

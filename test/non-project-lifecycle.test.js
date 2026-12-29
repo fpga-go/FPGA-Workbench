@@ -228,6 +228,15 @@ function harness(t, options = {}) {
     './slang': { SlangBackend: Backend },
     './encoding': { readSource: (...args) => h.read(...args) },
     './project-tree': projectTree,
+    './minimap-headers': require('../src/minimap-headers'),
+    './cursor-guides': require('../src/cursor-guides'),
+    './encoding-guard': require('../src/encoding-guard'),
+    './control-center': require('../src/control-center'),
+    './completion': require('../src/completion'),
+    './editing-tools': require('../src/editing-tools'),
+    './block-nav': require('../src/block-nav'),
+    './lint-explain': require('../src/lint-explain'),
+    './ip-filter': require('../src/ip-filter'),
     './highlighting': { HdlHighlighter: class { dispose() {} } },
     './lint-view': { LintView: class { update() {} dispose() {} } },
     './linting': { HdlLinter: class { constructor() {} dispose() {} projectChanged() {} reset() {} run() {} showOutput() {} setEnabled() {} configure() {} selectTool() {} selectManualTool() {} } },
@@ -258,12 +267,12 @@ function harness(t, options = {}) {
   return h;
 }
 
-test('package manifests expose openNonProject, setNonProjectScope, nonProject settings, version 0.3.0, and preserve grammars', timeout, () => {
+test('package manifests expose openNonProject, setNonProjectScope, nonProject settings, version 0.4.2, and preserve grammars', timeout, () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(path.join(rootDir, 'package-lock.json'), 'utf8'));
-  assert.equal(pkg.version, '0.3.0');
-  assert.equal(lock.version, '0.3.0');
-  assert.equal(lock.packages[''].version, '0.3.0');
+  assert.equal(pkg.version, '0.4.2');
+  assert.equal(lock.version, '0.4.2');
+  assert.equal(lock.packages[''].version, '0.4.2');
 
   const cmd = pkg.contributes.commands.find(c => c.command === 'fpgaWorkbench.openNonProject');
   assert.deepEqual(cmd, {
@@ -316,8 +325,8 @@ test('package manifests expose openNonProject, setNonProjectScope, nonProject se
   assert.equal(props['fpgaWorkbench.nonProject.maxFiles'].default, 5000);
   assert.deepEqual(props['fpgaWorkbench.nonProject.excludeDirs'].default, []);
 
-  assert.deepEqual(pkg.contributes.languages.map(l => l.id), ['verilog', 'systemverilog', 'vhdl', 'tcl', 'xdc', 'sdc', 'pdc', 'lpf']);
-  assert.equal(pkg.contributes.grammars.length, 8);
+  assert.deepEqual(pkg.contributes.languages.map(l => l.id), ['verilog', 'systemverilog', 'vhdl', 'tcl', 'xdc', 'sdc', 'pdc', 'lpf', 'qsf', 'cst']);
+  assert.equal(pkg.contributes.grammars.length, 10);
 });
 
 test('openNonProject handles direct folder/file URIs inside workspace, rejects outside URIs, and selectProject HDL filter', timeout, async t => {
@@ -353,7 +362,7 @@ test('openNonProject handles direct folder/file URIs inside workspace, rejects o
   h.openDialog = async opts => { capturedDialog = opts; return [h.vscode.Uri.file(file)]; };
   await h.app.selectProject();
   const entries = Object.entries(capturedDialog.filters);
-  assert.deepEqual(Array.from(entries[0][1]), ['xpr', 'lpf', 'ldf', 'prjx', 'f']);
+  assert.deepEqual(Array.from(entries[0][1]), ['xpr', 'qpf', 'qsf', 'gprj', 'cst', 'lpf', 'ldf', 'prjx', 'f']);
   assert.deepEqual(Array.from(capturedDialog.filters['HDL 源码（非工程模式）']), ['v', 'sv', 'vh', 'svh', 'vhd', 'vhdl']);
   assert.ok(entries.some(([, exts]) => Array.from(exts).includes('*')));
 });
@@ -627,7 +636,7 @@ test('non-project watchers reload on structural add/delete, ignore skipped and e
   const watchers = h.liveWatchers();
   assert.equal(watchers.length, 2);
   assert.equal(canonical(watchers[0].pattern.base), canonical(root));
-  assert.equal(watchers[0].pattern.pattern, '**/*.{fdc,lpf,ndc,pdc,prf,sdc,sv,svh,v,vh,vhd,vhdl,xdc}');
+  assert.equal(watchers[0].pattern.pattern, '**/*.{cst,fdc,lpf,ndc,pdc,prf,qsf,sdc,sv,svh,v,vh,vhd,vhdl,xdc}');
   assert.equal(canonical(watchers[1].pattern.base), canonical(outsideInc));
   assert.equal(watchers[1].pattern.pattern, '*.{sv,svh,v,vh,vhd,vhdl}');
 

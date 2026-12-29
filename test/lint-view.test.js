@@ -123,9 +123,87 @@ test('disposing releases the view and emitter once and ignores later updates', t
   const previous = h.view.getChildren()[0], changes = h.changes;
   h.view.dispose(); h.view.dispose();
   h.view.update({enabled: true, diagnostics: [{file: 'C:/rtl/top.v', severity: 'error', message: 'Late result'}]});
+  h.view.updateSlang({mode: 'errors', scope: 'activeFile', activeFile: 'C:/rtl/top.v', diagnostics: []});
   assert.equal(h.viewsDisposed, 1);
   assert.equal(h.eventsDisposed, 1);
   assert.equal(h.changes, changes);
   assert.deepEqual(h.view.getChildren(), []);
   assert.deepEqual(h.view.getChildren(previous), []);
+});
+
+test('updateSlang renders top built-in live diagnostics group, zero-issue state, clickable locations, and deduplicates identical snapshots', t => {
+  const h = harness(t);
+  const activeFile = 'C:/rtl/ctrl/synth_ctrl.sv';
+  const siblingFile = 'C:/rtl/ctrl/synth_alu.sv';
+
+  // 1. Zero-issue active-file state
+  h.view.updateSlang({
+    mode: 'errors',
+    scope: 'activeFile',
+    activeFile,
+    diagnostics: [],
+  });
+  let roots = h.view.getChildren();
+  assert.equal(roots[0].id, 'lint:slang');
+  assert.equal(roots[0].contextValue, 'fpgaWorkbench.lintSlang');
+  assert.equal(roots[0].label, '内置实时诊断：当前文件无问题 ✓');
+  assert.match(roots[0].description, /synth_ctrl\.sv · 仅错误/);
+  assert.equal(roots[0].command.command, 'fpgaWorkbench.configureSlangDiagnostics');
+  assert.equal(roots[0].collapsibleState, 0);
+
+  // Deduplicating identical updateSlang payload fires zero extra change events
+  const changesBefore = h.changes;
+  h.view.updateSlang({
+    mode: 'errors',
+    scope: 'activeFile',
+    activeFile,
+    diagnostics: [],
+  });
+  assert.equal(h.changes, changesBefore);
+
+  // 2. Active-file issues render expanded top group with clickable items
+  h.view.updateSlang({
+    mode: 'all',
+    scope: 'activeFile',
+    activeFile,
+    diagnostics: [
+      {file: activeFile, line: 19, column: 8, severity: 'warning', code: 'W-UNUSED', message: 'unused signal flag_q'},
+      {file: activeFile, line: 4, column: 2, severity: 'error', code: 'E-UNDECL', message: 'undeclared identifier bus_d\n💡 白话提示：信号未声明'},
+    ],
+  });
+  roots = h.view.getChildren();
+  const slangGroup = roots[0];
+  assert.equal(slangGroup.contextValue, 'fpgaWorkbench.lintSlang');
+  assert.equal(slangGroup.label, '内置实时诊断 · synth_ctrl.sv (2)');
+  assert.equal(slangGroup.collapsibleState, 2);
+  assert.equal(slangGroup.iconPath.color.id, 'problemsErrorIcon.foreground');
+  assert.equal(slangGroup.command.command, 'fpgaWorkbench.configureSlangDiagnostics');
+
+  const leaves = h.view.getChildren(slangGroup);
+  assert.equal(leaves.length, 2);
+  assert.equal(leaves[0].description, '5:3 · E-UNDECL');
+  assert.match(leaves[0].label, /undeclared identifier bus_d 💡 白话提示/);
+  assert.equal(leaves[0].command.command, 'vscode.open');
+  assert.equal(leaves[0].command.arguments[0].fsPath, activeFile);
+  assert.deepEqual(leaves[0].command.arguments[1].selection.start, {line: 4, character: 2});
+  assert.equal(leaves[1].description, '20:9 · W-UNUSED');
+
+  // 3. Project scope prefixes filenames on diagnostic descriptions
+  h.view.updateSlang({
+    mode: 'errors',
+    scope: 'project',
+    activeFile,
+    diagnostics: [
+      {file: siblingFile, line: 2, column: 0, severity: 'error', message: 'port mismatch'},
+    ],
+  });
+  const projGroup = h.view.getChildren()[0];
+  assert.equal(projGroup.label, '内置实时诊断 · 全工程 (1)');
+  assert.equal(h.view.getChildren(projGroup)[0].description, 'synth_alu.sv 3:1');
+
+  // 4. Compiler Lint updates preserve the top slang section; switching slang to 'off' removes it cleanly
+  h.view.update({enabled: true, status: '完成', tool: 'xvlog', diagnostics: []});
+  assert.equal(h.view.getChildren()[0].id, 'lint:slang');
+  h.view.updateSlang({mode: 'off', scope: 'activeFile', activeFile, diagnostics: []});
+  assert.deepEqual(h.view.getChildren().map(item => item.label), ['状态', '工具', '错误 (0)', '警告 (0)']);
 });

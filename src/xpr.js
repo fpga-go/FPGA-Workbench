@@ -5,9 +5,16 @@ const path = require('node:path');
 const { XMLParser, XMLValidator } = require('fast-xml-parser');
 const { readSource } = require('./encoding');
 const { inferTopFromSources, inferNonProjectTop } = require('./top-scanner');
+const { loadQuartusProject, loadGowinProject } = require('./eda-toolchains');
+const {
+  isIpDescriptorFile,
+  shouldSkipIpSubdir,
+  filterIpArtifacts,
+  resolveExternalXprIpStubs,
+} = require('./ip-filter');
 
 const HDL_EXTENSIONS = new Set(['.v', '.sv', '.vh', '.svh', '.vhd', '.vhdl']);
-const CONSTRAINT_EXTENSIONS = new Set(['.xdc', '.sdc', '.lpf', '.pdc', '.fdc', '.ndc', '.prf']);
+const CONSTRAINT_EXTENSIONS = new Set(['.xdc', '.sdc', '.lpf', '.pdc', '.fdc', '.ndc', '.prf', '.qsf', '.cst']);
 const NON_PROJECT_SKIP_DIRS = /^(\..*|node_modules|__pycache__|xsim\.dir|.*_tcr\.dir|.*\.runs|.*\.cache|.*\.hw|.*\.ip_user_files|syntmp|synwork|synlog)$/i;
 const NON_PROJECT_MAX_DEPTH = 10;
 const NON_PROJECT_MAX_FILES = 5000;
@@ -113,9 +120,11 @@ async function isFile(file) {
 function inferredType(file) {
   return ({ '.v': 'Verilog', '.vh': 'Verilog Header', '.sv': 'SystemVerilog', '.svh': 'SystemVerilog Header',
     '.vhd': 'VHDL', '.vhdl': 'VHDL', '.xdc': 'XDC', '.lpf': 'LPF', '.sdc': 'SDC', '.prf': 'PRF',
-    '.pdc': 'PDC', '.fdc': 'FDC', '.ndc': 'NDC', '.gcf': 'GCF',
-    '.xci': 'IP', '.xcix': 'IP Core Container', '.bd': 'Block Design',
-    '.ipx': 'IP', '.sbx': 'IP', '.lpc': 'IP', '.cxf': 'IP', '.cxz': 'IP', '.ccz': 'IP' })[path.extname(file).toLowerCase()] || 'File';
+    '.pdc': 'PDC', '.fdc': 'FDC', '.ndc': 'NDC', '.gcf': 'GCF', '.qsf': 'QSF', '.cst': 'CST',
+    '.xci': 'IP', '.xcix': 'IP Core Container', '.xco': 'IP', '.bd': 'Block Design',
+    '.qip': 'IP', '.ip': 'IP', '.sip': 'IP', '.qsys': 'IP',
+    '.ipx': 'IP', '.sbx': 'IP', '.lpc': 'IP', '.cxf': 'IP', '.cxz': 'IP', '.ccz': 'IP',
+    '.ipc': 'IP', '.mod': 'IP' })[path.extname(file).toLowerCase()] || 'File';
 }
 
 function parseLpfKeyValues(tokens) {
@@ -759,20 +768,8 @@ async function loadLatticeProject(projectPath, options = {}) {
   return loadStandaloneLpfProject(projectPath, parsedLpf, options);
 }
 
-function candidateStubs(xci, xpr) {
-  const root = path.dirname(xpr);
-  const stem = path.basename(xpr, path.extname(xpr));
-  const srcRoot = path.join(root, `${stem}.srcs`);
-  const relative = path.relative(srcRoot, xci);
-  const name = path.basename(xci, path.extname(xci));
-  const candidates = [];
-  if (relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
-    const genDir = path.join(root, `${stem}.gen`, path.dirname(relative));
-    candidates.push(path.join(genDir, `${name}_stub.v`), path.join(genDir, `${name}_stub.vhd`));
-  }
-  const xciDir = path.dirname(xci);
-  candidates.push(path.join(xciDir, `${name}_stub.v`), path.join(xciDir, `${name}_stub.vhd`));
-  return unique(candidates);
+function candidateStubs(xci, xpr, designFileset = 'sources_1') {
+  return unique(resolveExternalXprIpStubs(xci, xpr, designFileset));
 }
 
 function candidateNetlist(xci, xpr, designFileset) {
@@ -1571,6 +1568,7 @@ async function collectNonProjectFiles(rootDir, options = {}) {
     return excludeRules.some(rule => rule.isPath ? (relKey === rule.value || relKey.startsWith(`${rule.value}/`)) : nameKey === rule.value);
   };
   const files = [];
+  const ipDescriptorFiles = [];
   const includeHintDirs = [];
   let truncated = false;
 
@@ -1579,18 +1577,27 @@ async function collectNonProjectFiles(rootDir, options = {}) {
     let entries = [];
     try { entries = await fs.readdir(currentDir, { withFileTypes: true }); } catch { return; }
     entries.sort((a, b) => a.name.localeCompare(b.name, 'en'));
+    const hasIpDescHere = entries.some(e => e.isFile() && isIpDescriptorFile(e.name));
     for (const entry of entries) {
       if (truncated) return;
       const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
         if (NON_PROJECT_SKIP_DIRS.test(entry.name) || isExcluded(entry.name, fullPath)) continue;
+        if (shouldSkipIpSubdir(entry.name, {
+          parentDir: currentDir,
+          relativePath: path.relative(resolvedRoot, currentDir),
+          hasIpDescriptor: hasIpDescHere,
+          entries,
+        })) continue;
         if (/^(inc|include|includes|hdr|headers)$/i.test(entry.name)) {
           includeHintDirs.push(fullPath);
         }
         if (depth < maxDepth) await walk(fullPath, depth + 1);
       } else if (entry.isFile()) {
         const ext = path.extname(entry.name).toLowerCase();
-        if (HDL_EXTENSIONS.has(ext) || CONSTRAINT_EXTENSIONS.has(ext)) {
+        if (isIpDescriptorFile(entry.name)) {
+          if (ipDescriptorFiles.length < maxFiles) ipDescriptorFiles.push(fullPath);
+        } else if (HDL_EXTENSIONS.has(ext) || CONSTRAINT_EXTENSIONS.has(ext)) {
           if (files.length >= maxFiles) {
             truncated = true;
             return;
@@ -1602,7 +1609,7 @@ async function collectNonProjectFiles(rootDir, options = {}) {
   }
 
   await walk(resolvedRoot, 0);
-  return { files, includeHintDirs: unique(includeHintDirs), truncated };
+  return { files, ipDescriptorFiles: unique(ipDescriptorFiles), includeHintDirs: unique(includeHintDirs), truncated };
 }
 
 function isWithinDir(targetPath, baseDir) {
@@ -1664,18 +1671,21 @@ async function loadNonProject(targetPath, options = {}) {
   const designFiles = [];
   const headerFiles = [];
   const simFiles = [];
+  const ipStubEntries = [];
   const constrFiles = [];
-  const makeEntry = (filePath, relPath, fileset, usedIn) => ({
+  const rawHdlPaths = [];
+  const makeEntry = (filePath, relPath, fileset, usedIn, extra = {}) => ({
     path: filePath,
     rawPath: relPath,
     fileset,
-    type: inferredType(filePath),
+    type: extra.type || inferredType(filePath),
     exists: true,
     existence: 'exists',
     enabled: true,
     usedIn,
     library: 'work',
-    generated: false,
+    generated: Boolean(extra.generated),
+    ...(extra.origin ? { origin: extra.origin } : {}),
     selected: true,
   });
 
@@ -1684,18 +1694,78 @@ async function loadNonProject(targetPath, options = {}) {
     const relPath = path.relative(root, filePath).replace(/\\/g, '/');
     if (CONSTRAINT_EXTENSIONS.has(ext)) {
       constrFiles.push(makeEntry(filePath, relPath, '约束文件', ['synthesis', 'implementation']));
-    } else if (ext === '.vh' || ext === '.svh') {
+    } else if (HDL_EXTENSIONS.has(ext)) {
+      rawHdlPaths.push(filePath);
+    }
+  }
+
+  const ipFiltered = filterIpArtifacts({
+    hdlFiles: rawHdlPaths,
+    ipDescriptorFiles: collected.ipDescriptorFiles || [],
+    entryFile,
+  });
+
+  for (const filePath of ipFiltered.userHdlFiles) {
+    const ext = path.extname(filePath).toLowerCase();
+    const relPath = path.relative(root, filePath).replace(/\\/g, '/');
+    if (ext === '.vh' || ext === '.svh') {
       headerFiles.push(makeEntry(filePath, relPath, '头文件', ['synthesis', 'simulation']));
     } else if (isNonProjectSimFile(relPath)) {
       simFiles.push(makeEntry(filePath, relPath, '仿真源码', ['simulation']));
-    } else if (HDL_EXTENSIONS.has(ext)) {
+    } else {
       designFiles.push(makeEntry(filePath, relPath, '设计源码', ['synthesis', 'simulation']));
     }
   }
 
-  const hdlFiles = [...designFiles, ...headerFiles, ...simFiles];
+  const stubByIpLower = new Map();
+  for (const stub of ipFiltered.ipStubFiles) {
+    const relPath = path.relative(root, stub.path).replace(/\\/g, '/');
+    ipStubEntries.push(makeEntry(stub.path, relPath, 'IP 声明', ['synthesis', 'simulation'], {
+      type: ipStubType(stub.path),
+      generated: true,
+      origin: stub.origin,
+    }));
+    if (stub.ipName) stubByIpLower.set(stub.ipName.toLowerCase(), stub);
+  }
+
+  const ipReferences = [];
+  const coveredStubKeys = new Set();
+  for (const descPath of collected.ipDescriptorFiles || []) {
+    const relDesc = path.relative(root, descPath).replace(/\\/g, '/');
+    const ipStemLower = path.basename(descPath, path.extname(descPath)).toLowerCase();
+    const matchedStub = stubByIpLower.get(ipStemLower);
+    if (matchedStub) coveredStubKeys.add(key(matchedStub.path));
+    ipReferences.push({
+      path: descPath,
+      rawPaths: [relDesc],
+      filesets: ['IP 声明'],
+      existence: 'exists',
+      netlistPath: null,
+      netlistExistence: 'missing',
+      artifactPaths: matchedStub ? [matchedStub.path] : [],
+    });
+  }
+  for (const stub of ipFiltered.ipStubFiles) {
+    if (coveredStubKeys.has(key(stub.path))) continue;
+    const relStub = path.relative(root, stub.path).replace(/\\/g, '/');
+    ipReferences.push({
+      path: stub.origin || stub.path,
+      rawPaths: [relStub],
+      filesets: ['IP 声明'],
+      existence: 'exists',
+      netlistPath: null,
+      netlistExistence: 'missing',
+      artifactPaths: [stub.path],
+    });
+  }
+
+  const userHdlEntries = [...designFiles, ...headerFiles, ...simFiles];
+  const hdlFiles = [...userHdlEntries, ...ipStubEntries];
   const files = [...hdlFiles, ...constrFiles];
   const sourceFiles = unique(hdlFiles.map(file => file.path));
+  const topCandidateSources = userHdlEntries.length
+    ? unique(userHdlEntries.map(file => file.path))
+    : sourceFiles;
 
   const refPath = path.join(root, '.nonproject');
   const includeDirs = [root, ...collected.includeHintDirs];
@@ -1722,12 +1792,13 @@ async function loadNonProject(targetPath, options = {}) {
   const topInference = options.deferTopInference
     ? { kind: 'nonproject', entryFile }
     : undefined;
-  const top = topInference ? '' : await inferNonProjectTop(sourceFiles, entryFile);
+  const top = topInference ? '' : await inferNonProjectTop(topCandidateSources, entryFile);
 
   const filesets = [];
   if (designFiles.length) filesets.push({ name: '设计源码', type: 'DesignSrcs', top, srcSets: [] });
   if (headerFiles.length) filesets.push({ name: '头文件', type: 'Headers', top: '', srcSets: [] });
   if (simFiles.length) filesets.push({ name: '仿真源码', type: 'SimulationSrcs', top: '', srcSets: [] });
+  if (ipStubEntries.length) filesets.push({ name: 'IP 声明', type: 'BlockSrcs', top: '', srcSets: [] });
   if (constrFiles.length) filesets.push({ name: '约束文件', type: 'Constrs', top: '', srcSets: [] });
   if (!filesets.length) {
     filesets.push({ name: '设计源码', type: 'DesignSrcs', top: '', srcSets: [] });
@@ -1752,7 +1823,8 @@ async function loadNonProject(targetPath, options = {}) {
     selectedFilesets: filesets.map(set => set.name),
     files,
     sourceFiles,
-    ipReferences: [],
+    ipReferences,
+    ipNames: [...ipFiltered.ipNames],
     includeSimulation: true,
     includeDirs: unique(includeDirs),
     defines: [...new Set(defines)],
@@ -1768,6 +1840,8 @@ async function loadProject(xprPath, options = {}) {
   if (stat?.isDirectory()) return loadNonProject(projectPath, options);
   const ext = path.extname(projectPath).toLowerCase();
   if (HDL_EXTENSIONS.has(ext)) return loadNonProject(projectPath, options);
+  if (ext === '.qpf' || ext === '.qsf') return loadQuartusProject(projectPath, options);
+  if (ext === '.gprj' || ext === '.cst') return loadGowinProject(projectPath, options);
   if (ext === '.lpf' || ext === '.ldf') return loadLatticeProject(projectPath, options);
   if (ext === '.prjx') return loadLiberoProject(projectPath, options);
   if (ext !== '.xpr') return loadFilelistProject(projectPath, options);
@@ -1846,14 +1920,16 @@ async function loadProject(xprPath, options = {}) {
     }
     if (file.path && !file.exists && file.enabled && file.selected) warnings.push(`工程文件不存在：${file.path}`);
   }));
+  const designFileset = isDesign(main) ? main.name : sets.find(set => selected.has(set.name) && isDesign(set))?.name || 'sources_1';
+  const isVivadoIpFile = file => /^\.xcix?$/i.test(path.extname(file.path || file.rawPath || ''));
   if (options.includeIpStubs !== false) {
     const seenIp = new Set();
     const known = new Set(files.filter(file => file.path && file.enabled && file.selected).map(file => key(file.path)));
     for (const file of [...files]) {
-      if (!file.selected || !file.enabled || !file.exists || path.extname(file.path).toLowerCase() !== '.xci') continue;
+      if (!file.selected || !file.enabled || !file.exists || !isVivadoIpFile(file)) continue;
       if (seenIp.has(key(file.path))) continue;
       seenIp.add(key(file.path));
-      for (const candidate of candidateStubs(file.path, projectPath)) {
+      for (const candidate of candidateStubs(file.path, projectPath, designFileset)) {
         let exists = false;
         try { exists = await isFile(candidate); } catch (error) { warnings.push(`无法检查 IP 声明：${error.message}`); }
         if (!exists) continue;
@@ -1865,11 +1941,14 @@ async function loadProject(xprPath, options = {}) {
       }
     }
   }
-  const designFileset = isDesign(main) ? main.name : sets.find(set => selected.has(set.name) && isDesign(set))?.name || 'sources_1';
   const ipReferences = [];
+  const ipNamesSet = new Set();
   const seenReferences = new Map();
   for (const file of files) {
-    if (!file.selected || !file.enabled || path.extname(file.path || file.rawPath).toLowerCase() !== '.xci') continue;
+    if (!file.selected || !file.enabled || !isVivadoIpFile(file)) continue;
+    const rawOrPath = file.path || file.rawPath || '';
+    const ipStem = path.basename(rawOrPath, path.extname(rawOrPath));
+    if (ipStem) ipNamesSet.add(ipStem);
     const identity = file.path ? key(file.path) : `raw:${file.rawPath}`;
     const previous = seenReferences.get(identity);
     if (previous) {
@@ -1887,7 +1966,7 @@ async function loadProject(xprPath, options = {}) {
       const xciDir = path.dirname(file.path);
       reference.netlistPath = netlistV;
       reference.artifactPaths = unique([
-        ...candidateStubs(file.path, projectPath),
+        ...candidateStubs(file.path, projectPath, designFileset),
         path.join(netlistDir, `${name}_stub.v`),
         path.join(netlistDir, `${name}_stub.vhd`),
         netlistV,
@@ -1936,7 +2015,7 @@ async function loadProject(xprPath, options = {}) {
   return { path: projectPath, root: path.dirname(projectPath), name: path.basename(projectPath, path.extname(projectPath)),
     part: first(config, 'part'), vivadoVersion: version, top: main.top,
     filesets: sets.map(({ name, type, top, props }) => ({ name, type, top, srcSets: [...(props.get('srcset') || [])] })), selectedFilesets: [...selected],
-    files, sourceFiles, ipReferences, includeSimulation,
+    files, sourceFiles, ipReferences, ipNames: [...ipNamesSet], includeSimulation,
     includeDirs: unique(includeDirs), defines: [...new Set(defines)], warnings: [...new Set(warnings)] };
 }
 
@@ -1972,6 +2051,14 @@ function filelist(project, baseDirectory, options = {}) {
       `// Libero PRJX: ${slash(project.prjxPath || project.path)}`,
       `// Libero PDC: ${slash(project.pdcPath)}`,
       ...(project.pdc ? [`// PDC constraints: ios ${project.pdc.ios.length}; iobanks ${project.pdc.iobanks.length}`] : []),
+    ] : []),
+    ...(project.projectType === 'quartus' ? [
+      `// Quartus QPF: ${slash(project.qpfPath || project.path)}`,
+      `// Quartus QSF: ${slash(project.qsfPath)}`,
+    ] : []),
+    ...(project.projectType === 'gowin' ? [
+      `// Gowin GPRJ: ${slash(project.gprjPath || project.path)}`,
+      `// Gowin CST: ${slash(project.cstPath)}`,
     ] : []),
     ...(project.projectType === 'nonproject' ? [
       `// Mode: Non-project (${comment(project.nonProjectMode || 'directory')})`,

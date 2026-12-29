@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { extractModuleTemplates, formatInstantiation } = require('../src/instantiation');
+const { extractModuleTemplates, formatInstantiation, resolvePortBitWidth } = require('../src/instantiation');
 
 const sv = (text, extension = 'sv') => extractModuleTemplates('sample.' + extension, text);
 const vhdl = text => extractModuleTemplates('sample.VHDL', text);
@@ -176,8 +176,8 @@ test('plain and snippet formatting align association columns and honor indentati
     for (const sigil of ['(', ')']) assert.equal(group[0].indexOf(sigil), group[1].indexOf(sigil));
   }
   assert.equal(rows[2].indexOf('//'), rows[3].indexOf('//'));
-  assert.match(rows[2], /, \/\/ input\s+wire$/);
-  assert.match(rows[3], /\)  \/\/ output reg\s+\[7:0\]$/);
+  assert.match(rows[2], /, \/\/ input\s+wire 1bit$/);
+  assert.match(rows[3], /\)  \/\/ output reg\s+8bit \[7:0\]$/);
   const snippet = formatInstantiation(m, { snippet: true, indent: '  ', indentUnit: '\t', includeComments: false });
   assert.ok(snippet.startsWith('sample #(\n\t.WIDTH'));
   assert.ok(snippet.includes(') $' + '{1:u_sample} ('));
@@ -205,11 +205,11 @@ test('types and ranges spanning source lines occupy a single generated HDL comme
   const plain = formatInstantiation(m);
   const portLines = plain.split('\n').filter(line => line.includes('//'));
   assert.equal(plain.split('\n').length, 4);
-  assert.match(portLines[0], /\/\/ input\s+struct packed \{ logic \[2:0\] field; \}/);
-  assert.match(portLines[1], /\/\/ output\s+logic\s+\[7: 0\]/);
+  assert.match(portLines[0], /\/\/ input\s+struct packed \{ logic \[2:0\] field; \}$/);
+  assert.match(portLines[1], /\/\/ output\s+logic\s+8bit\s+\[7: 0\]$/);
   const [e] = vhdl('entity Sample is port (data : in bit_vector(\r\n  7 downto\n 0)); end;');
   const vhdlCode = formatInstantiation(e, { targetLanguage: 'vhdl' });
-  assert.match(vhdlCode, /-- in bit_vector\( 7 downto 0\)/);
+  assert.match(vhdlCode, /-- in bit_vector\( 7 downto 0\) 8bit$/m);
   assert.equal(vhdlCode.split('\n').length, 4);
 });
 
@@ -254,4 +254,129 @@ test('extended VHDL identifier spelling and case are preserved in native snippet
   const snippet = formatInstantiation(m, { ...options, snippet: true });
   const expanded = snippet.replace(/\$\{1:((?:\\.|[^\\}])*)\}/, '$1').replace(/\\([\\$}])/g, '$1');
   assert.equal(expanded, code);
+});
+
+test('resolvePortBitWidth and formatInstantiation emit aligned 1bit / Nbit comments across parameterized Verilog, SV, uppercase legacy wrappers, and VHDL', () => {
+  // 1. Exact aligned Verilog bit-width columns (scalars, fixed buses, parameterized buses, untyped ports)
+  const [core] = sv([
+    'module packet_fifo #(parameter DATA_W = 32, HALF_W = DATA_W / 2, DEPTH = 256) (',
+    '  input wire clk,',
+    '  input wire [7:0] din,',
+    '  output reg [DATA_W-1:0] dout,',
+    '  output vld_o,',
+    '  input logic [3:0][7:0] matrix_i,',
+    '  output logic [$clog2(DEPTH)-1:0] wr_ptr_o,',
+    '  input logic [HALF_W-1:0] half_i [4],',
+    '  input int count_i,',
+    '  input byte tag_i,',
+    '  input shortint offset_i,',
+    '  input longint timestamp_i,',
+    '  input real analog_i,',
+    '  bus_if.slave s_bus,',
+    '  input logic [`UNKNOWN_MACRO-1:0] ext_i',
+    ');',
+    'endmodule'
+  ].join('\n'));
+
+  const expectedWidths = [
+    ['clk', '1bit'],
+    ['din', '8bit'],
+    ['dout', '32bit'],
+    ['vld_o', '1bit'],
+    ['matrix_i', '32bit'],
+    ['wr_ptr_o', '8bit'],
+    ['half_i', '16bit×4'],
+    ['count_i', '32bit'],
+    ['tag_i', '8bit'],
+    ['offset_i', '16bit'],
+    ['timestamp_i', '64bit'],
+    ['analog_i', ''],
+    ['s_bus', ''],
+    ['ext_i', '']
+  ];
+  assert.deepEqual(
+    core.ports.map(p => [p.name, resolvePortBitWidth(p, core.parameters, false)]),
+    expectedWidths
+  );
+
+  // Verify exact clean 4-port Verilog block alignment
+  const [simple4] = sv([
+    'module simple_stage #(parameter DATA_W = 32) (',
+    '  input wire clk,',
+    '  input wire [7:0] din,',
+    '  output reg [DATA_W-1:0] dout,',
+    '  output vld_o',
+    ');',
+    'endmodule'
+  ].join('\n'), 'v');
+  const verilogOut = formatInstantiation(simple4);
+  assert.equal(verilogOut, [
+    'simple_stage #(',
+    '    .DATA_W ( 32 )',
+    ') u_simple_stage (',
+    '    .clk   ( clk   ), // input  wire 1bit',
+    '    .din   ( din   ), // input  wire 8bit  [7:0]',
+    '    .dout  ( dout  ), // output reg  32bit [DATA_W-1:0]',
+    '    .vld_o ( vld_o )  // output      1bit',
+    ');'
+  ].join('\n'));
+
+  // 2. Uppercase legacy / IP wrapper keywords (MODULE, PARAMETER, INPUT, OUTPUT, WIRE, REG, ENDMODULE)
+  const [upperMod] = sv([
+    'MODULE legacy_wrapper #(PARAMETER DATA_W = 8\'d16) (',
+    '  INPUT WIRE clk_i,',
+    '  OUTPUT REG [DATA_W-1:0] sample_o',
+    ');',
+    'ENDMODULE'
+  ].join('\n'), 'v');
+  assert.ok(upperMod);
+  assert.equal(upperMod.name, 'legacy_wrapper');
+  assert.equal(upperMod.parameters.length, 1);
+  assert.deepEqual(
+    upperMod.ports.map(p => [p.name, p.direction, resolvePortBitWidth(p, upperMod.parameters, false)]),
+    [
+      ['clk_i', 'input', '1bit'],
+      ['sample_o', 'output', '16bit']
+    ]
+  );
+
+  // Non-ANSI uppercase wrapper
+  const [upperNonAnsi] = sv([
+    'MODULE legacy_non_ansi(clk_i, q_o);',
+    'PARAMETER W = 4\'h8;',
+    'INPUT WIRE clk_i;',
+    'OUTPUT REG [W-1:0] q_o;',
+    'ENDMODULE'
+  ].join('\n'), 'v');
+  assert.deepEqual(
+    upperNonAnsi.ports.map(p => [p.name, p.direction, resolvePortBitWidth(p, upperNonAnsi.parameters, false)]),
+    [
+      ['clk_i', 'input', '1bit'],
+      ['q_o', 'output', '8bit']
+    ]
+  );
+
+  // 3. VHDL entity instantiation bit-width comments
+  const [vhdlUnit] = vhdl([
+    'library ieee;',
+    'use ieee.std_logic_1164.all;',
+    'entity stream_node is',
+    '  generic ( G_WIDTH : positive := 8 );',
+    '  port (',
+    '    clk_i  : in  std_logic;',
+    '    data_o : out std_logic_vector(G_WIDTH-1 downto 0)',
+    '  );',
+    'end entity stream_node;'
+  ].join('\n'));
+  const vhdlOut = formatInstantiation(vhdlUnit, { targetLanguage: 'vhdl' });
+  assert.equal(vhdlOut, [
+    'u_stream_node : entity work.stream_node',
+    '    generic map (',
+    '        G_WIDTH => 8',
+    '    )',
+    '    port map (',
+    '        clk_i  => clk_i,  -- in  std_logic 1bit',
+    '        data_o => data_o  -- out std_logic_vector(G_WIDTH-1 downto 0) 8bit',
+    '    );'
+  ].join('\n'));
 });

@@ -668,3 +668,68 @@ test('non-project enforces boundaryRoots, supports scopeRoot expansion, maxDepth
     Module._load = originalLoad;
   }
 });
+
+test('non-project and split prj/*.xpr layouts filter IP *.gen trees by IP filename and keep at most one stub per IP', async t => {
+  const root = await makeTempDir(t, 'nonproj-ip-filter-', {
+    'rtl/soc_top.v': [
+      'module soc_top(input wire clk_in, output wire [7:0] dout);',
+      '  wire clk_sys;',
+      '  clk_gen_ip u_clk(.clk_in1(clk_in), .clk_out1(clk_sys));',
+      '  fifo_buf_ip u_fifo(.clk(clk_sys), .dout(dout));',
+      '  sys_bd_wrapper u_bd(.a(clk_sys));',
+      'endmodule',
+      '',
+    ].join('\n'),
+    'ip/clk_gen_ip/clk_gen_ip.xci': '<spirit:design xmlns:spirit="http://www.spiritconsortium.org/XMLSchema/SPIRIT/1685-2009"/>\n',
+    'ip/fifo_buf_ip/fifo_buf_ip.xci': '<spirit:design xmlns:spirit="http://www.spiritconsortium.org/XMLSchema/SPIRIT/1685-2009"/>\n',
+    'ip/unbuilt_mac_ip/unbuilt_mac_ip.xci': '<spirit:design xmlns:spirit="http://www.spiritconsortium.org/XMLSchema/SPIRIT/1685-2009"/>\n',
+    'demo_soc.gen/sources_1/ip/clk_gen_ip/clk_gen_ip_stub.v': 'module clk_gen_ip(input clk_in1, output clk_out1); endmodule\n',
+    'demo_soc.gen/sources_1/ip/clk_gen_ip/clk_gen_ip_stub.vhd': 'entity clk_gen_ip is end entity;\n',
+    'demo_soc.gen/sources_1/ip/clk_gen_ip/clk_gen_ip_sim_netlist.v': 'module clk_gen_ip(input clk_in1, output clk_out1); LUT6 u0(); endmodule\n',
+    'demo_soc.gen/sources_1/ip/clk_gen_ip/hdl/clk_wiz_v6_rfs.v': 'module clk_wiz_v6_rfs; endmodule\n',
+    'demo_soc.gen/sources_1/ip/clk_gen_ip/sim/clk_gen_ip.v': 'module clk_gen_ip; endmodule\n',
+    'demo_soc.gen/sources_1/ip/clk_gen_ip/synth/clk_gen_ip.v': 'module clk_gen_ip; endmodule\n',
+    'demo_soc.gen/sources_1/ip/clk_gen_ip/example_design/clk_gen_ip_exdes.v': 'module clk_gen_ip_exdes; endmodule\n',
+    'demo_soc.gen/sources_1/ip/fifo_buf_ip/fifo_buf_ip_stub.v': 'module fifo_buf_ip(input clk, output [7:0] dout); endmodule\n',
+    'demo_soc.gen/sources_1/ip/fifo_buf_ip/fifo_buf_ip_sim_netlist.v': 'module fifo_buf_ip; endmodule\n',
+    'demo_soc.gen/sources_1/bd/sys_bd/hdl/sys_bd_wrapper.v': 'module sys_bd_wrapper(input wire a); endmodule\n',
+    'prj/demo_soc.xpr': [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<Project Version="7" Minor="65">',
+      '  <Configuration><Option Name="Part" Val="xc7a35tcpg236-1"/></Configuration>',
+      '  <FileSets>',
+      '    <FileSet Name="sources_1" Type="DesignSrcs" RelSrcDir="$PSRCDIR/sources_1">',
+      '      <File Path="$PPRDIR/../rtl/soc_top.v"/>',
+      '      <File Path="$PPRDIR/../ip/clk_gen_ip/clk_gen_ip.xci"/>',
+      '      <File Path="$PPRDIR/../ip/fifo_buf_ip/fifo_buf_ip.xci"/>',
+      '      <File Path="$PPRDIR/../ip/unbuilt_mac_ip/unbuilt_mac_ip.xci"/>',
+      '      <Config><Option Name="TopModule" Val="soc_top"/></Config>',
+      '    </FileSet>',
+      '  </FileSets>',
+      '</Project>',
+      '',
+    ].join('\n'),
+  });
+
+  // 1. Non-Project scan prunes *.gen/{hdl,sim,synth,example_design}, excludes *_sim_netlist & *_rfs,
+  // keeps '设计源码' pure user RTL + BD wrapper, and places 1 stub per IP into 'IP 声明'!
+  const npProj = await loadProject(root);
+  assert.equal(npProj.projectType, 'nonproject');
+  assert.equal(npProj.top, 'soc_top');
+  const designEntries = npProj.files.filter(f => f.fileset === '设计源码').map(f => path.basename(f.path)).sort();
+  assert.deepEqual(designEntries, ['soc_top.v', 'sys_bd_wrapper.v']);
+  const ipEntries = npProj.files.filter(f => f.fileset === 'IP 声明');
+  assert.equal(ipEntries.length, 2);
+  assert.ok(ipEntries.every(f => f.generated === true));
+  assert.deepEqual(ipEntries.map(f => path.basename(f.path)).sort(), ['clk_gen_ip_stub.v', 'fifo_buf_ip_stub.v']);
+  assert.deepEqual([...npProj.ipNames].sort(), ['clk_gen_ip', 'fifo_buf_ip', 'unbuilt_mac_ip']);
+  assert.equal(npProj.sourceFiles.length, 4, 'Only 2 user/BD files + 2 unique IP stubs');
+
+  // 2. Split prj/demo_soc.xpr + ../ip/*.xci + ../demo_soc.gen discovers parent-level *_stub.v files!
+  const xprProj = await loadProject(path.join(root, 'prj', 'demo_soc.xpr'));
+  assert.deepEqual(
+    xprProj.sourceFiles.map(f => path.basename(f)).sort(),
+    ['clk_gen_ip_stub.v', 'fifo_buf_ip_stub.v', 'soc_top.v']
+  );
+  assert.deepEqual([...xprProj.ipNames].sort(), ['clk_gen_ip', 'fifo_buf_ip', 'unbuilt_mac_ip']);
+});

@@ -17,6 +17,7 @@
 !media/fpga-go-marketplace.png
 !syntaxes/*.json
 !snippets/*.json
+!walkthroughs/*.md
 !vendor/slang/**
 !vendor/oniguruma/**
 !vendor/licenses/**

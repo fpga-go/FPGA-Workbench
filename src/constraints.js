@@ -1,8 +1,9 @@
 'use strict';
 
 const path = require('node:path');
+const { parseQsfConstraints, parseCstConstraints } = require('./eda-toolchains');
 
-const CONSTRAINT_EXT_RE = /\.(?:xdc|sdc|fdc|ndc|lpf|prf|pdc)$/i;
+const CONSTRAINT_EXT_RE = /\.(?:xdc|sdc|fdc|ndc|lpf|prf|pdc|qsf|cst)$/i;
 
 function isConstraintFile(filePath) {
   return CONSTRAINT_EXT_RE.test(String(filePath || ''));
@@ -20,6 +21,8 @@ function constraintKind(filePath) {
   if (ext === '.sdc' || ext === '.fdc' || ext === '.ndc') return 'sdc';
   if (ext === '.lpf' || ext === '.prf') return 'lpf';
   if (ext === '.pdc') return 'pdc';
+  if (ext === '.qsf') return 'qsf';
+  if (ext === '.cst') return 'cst';
   return 'xdc';
 }
 
@@ -1291,6 +1294,8 @@ function parseConstraintFile(filePath, text) {
   const kind = constraintKind(safePath);
   if (kind === 'lpf') return parseLpf(safePath, safeText);
   if (kind === 'pdc') return parsePdc(safePath, safeText);
+  if (kind === 'qsf') return parseQsfConstraints(safeText, safePath);
+  if (kind === 'cst') return parseCstConstraints(safeText, safePath);
   return parseXdcOrSdc(safePath, safeText, kind);
 }
 

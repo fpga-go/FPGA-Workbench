@@ -4,6 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {buildLintPlan, parseLintOutput, filterLintOutput, unlocatedLintMessages} = require('./lint-tools');
 const {discoverLintTools, resolveLintExecutable, resolveLintCompanions, runLintProcess} = require('./lint-process');
+const {appendChineseDiagnosticHint} = require('./lint-explain');
 
 const canonical = file => process.platform === 'win32' ? path.resolve(file).toLowerCase() : path.resolve(file);
 const supported = document => document?.uri?.scheme === 'file' && /\.(v|sv|vh|svh|vhd|vhdl)$/i.test(document.uri.fsPath);
@@ -56,8 +57,16 @@ class HdlLinter {
   constructor(vscode, getProject, options = {}) {
     this.vscode = vscode;
     this.getProject = getProject;
-    this.discoverTools = options.discoverTools || discoverLintTools;
-    this.resolveTool = options.resolveTool || resolveLintExecutable;
+    this.discoverTools = options.discoverTools || (opts => discoverLintTools({
+      scanInstalled: true,
+      preferredVivadoVersion: this.getProject?.()?.vivadoVersion,
+      ...opts,
+    }));
+    this.resolveTool = options.resolveTool || ((backend, configured, opts) => resolveLintExecutable(backend, configured, {
+      scanInstalled: !configured,
+      preferredVivadoVersion: this.getProject?.()?.vivadoVersion,
+      ...opts,
+    }));
     this.resolveCompanions = options.resolveCompanions || resolveLintCompanions;
     this.onDidChange = options.onDidChange || (() => {});
     this.selectionRevision = 0;
@@ -252,6 +261,7 @@ class HdlLinter {
     const timeoutMs = cfg.get('lint.timeoutMs', 30000);
     const ignoreTimescaleWarnings = cfg.get('lint.ignoreTimescaleWarnings', true);
     const verbose = cfg.get('lint.verbose', false);
+    const chineseHints = cfg.get('diagnostics.chineseHints', true) !== false;
     const operation = async () => {
       if (this.disposed || generation !== this.generation) return;
       const abort = this.abortController = new AbortController();
@@ -310,6 +320,13 @@ class HdlLinter {
         }
         if (!current()) return;
         const diagnostics = parseLintOutput(backend, output, {cwd: temporary, files: target.files, ignoreTimescaleWarnings});
+        if (chineseHints) {
+          for (const item of diagnostics) {
+            if (item && typeof item.message === 'string') {
+              item.message = appendChineseDiagnosticHint(item.message, {enabled: true});
+            }
+          }
+        }
         if (code !== 0 && !diagnostics.some(item => item.severity === 'error')) {
           diagnostics.push({file: target.anchor, line: 0, column: 0, severity: 'error',
             message: `${toolName(backend)} 检查未完成（退出码 ${code}）。请查看 Lint 输出。`});

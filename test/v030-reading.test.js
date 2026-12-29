@@ -40,10 +40,8 @@ function offsetAt(text, pos) {
 function createHarness(t, initialConfig = {}) {
   const configValues = new Map(Object.entries({
     watchFiles: true,
-    'hover.enabled': true,
     'constraints.portCodeLens': false,
     'diagnostics.slang': 'off',
-    'minimap.commentHeaders': true,
     'minimap.sectionHeaderFontSize': 12,
     ...initialConfig,
   }));
@@ -80,6 +78,9 @@ function createHarness(t, initialConfig = {}) {
     langConfigUpdates,
     globalState,
     diagnosticCollections: new Map(),
+    lintSlangSnapshots: [],
+    syncedExternalDocs: [],
+    liveDiagFlags: [],
   };
 
   const disposable = () => ({ disposed: false, dispose() { this.disposed = true; } });
@@ -129,6 +130,13 @@ function createHarness(t, initialConfig = {}) {
     getDiagnostics() {
       return h.diagnosticsData;
     }
+    setLiveDiagnostics(flag) {
+      h.liveDiagFlags.push(flag);
+    }
+    syncExternalDocument(doc) {
+      h.syncedExternalDocs.push(doc?.uri?.fsPath);
+      return true;
+    }
     async changed() {}
     async showHierarchy() {}
   }
@@ -176,6 +184,8 @@ function createHarness(t, initialConfig = {}) {
     TreeItemCollapsibleState: { None: 0, Collapsed: 1 },
     StatusBarAlignment: { Left: 1 },
     window: {
+      activeTextEditor: undefined,
+      visibleTextEditors: [],
       onDidChangeActiveTextEditor: events.activeEditor.event,
       onDidChangeTextEditorSelection: events.selection.event,
       createOutputChannel: () => ({ ...disposable(), appendLine: line => h.logs.push(line), show() {} }),
@@ -284,8 +294,12 @@ function createHarness(t, initialConfig = {}) {
           ...disposable(),
           name,
           entries,
-          set: (u, diags) => entries.set(u.toString(), diags),
-          clear: () => entries.clear(),
+          setCount: 0,
+          deleteCount: 0,
+          clearCount: 0,
+          set: (u, diags) => { col.setCount++; entries.set(u.toString(), diags); },
+          delete: u => { col.deleteCount++; entries.delete(u.toString()); },
+          clear: () => { col.clearCount++; entries.clear(); },
         };
         h.diagnosticCollections.set(name, col);
         return col;
@@ -335,8 +349,21 @@ function createHarness(t, initialConfig = {}) {
       },
     },
     './project-tree': require('../src/project-tree'),
+    './minimap-headers': require('../src/minimap-headers'),
+    './cursor-guides': require('../src/cursor-guides'),
+    './encoding-guard': require('../src/encoding-guard'),
+    './control-center': require('../src/control-center'),
+    './completion': require('../src/completion'),
+    './editing-tools': require('../src/editing-tools'),
+    './block-nav': require('../src/block-nav'),
+    './lint-explain': require('../src/lint-explain'),
+    './ip-filter': require('../src/ip-filter'),
     './highlighting': { HdlHighlighter: class { dispose() {} } },
-    './lint-view': { LintView: class { update() {} dispose() {} } },
+    './lint-view': { LintView: class {
+      update() {}
+      updateSlang(snap) { h.lintSlangSnapshots.push(snap); }
+      dispose() {}
+    } },
     './linting': {
       HdlLinter: class {
         dispose() {} projectChanged() {} reset() {} run() {} showOutput() {}
@@ -361,7 +388,10 @@ function createHarness(t, initialConfig = {}) {
     clearTimeout: id => h.timers.delete(id),
   }, { filename: 'extension.js' });
 
-  h.app = mod.exports.activate(context).workbench;
+  const activated = mod.exports.activate(context);
+  h.activated = activated;
+  h.app = activated.workbench;
+  h.cursorGuides = activated.cursorGuides;
   h.fireConfig = key => events.configuration.fire({
     affectsConfiguration: name => name === key || name === `fpgaWorkbench.${key}`,
   });
@@ -430,9 +460,13 @@ test('HDL hover merges slangHover, parentLinks, top-port constraints, VHDL struc
 
   await h.app.load(xpr);
 
-  // 1. Top-module port hover includes slangHover + constraint markdown.
+  // 0. Default hover.enabled is false out of the box (no config key set).
   const topDoc = h.makeDoc(topFile);
   const clkPos = positionAt(topText, topText.indexOf('sys_clk'));
+  assert.equal(await h.hoverProvider.provideHover(topDoc, clkPos), null);
+
+  // 1. Enabling hover.enabled shows slangHover + constraint markdown on top-module port.
+  h.configValues.set('hover.enabled', true);
   const topHover = await h.hoverProvider.provideHover(topDoc, clkPos);
   assert.ok(topHover, 'expected hover on top port');
   assert.equal(topHover.contents.isTrusted, true);
@@ -537,7 +571,16 @@ test('constraint files support definition jump, hover, and incremental updates w
   assert.equal(h.app.constraints.size, 4, 'only enabled existing constraint files are indexed');
   assert.equal(h.app.members.size, 1, 'members stays HDL-only');
 
-  // Jump from each constraint format to top RTL port.
+  // Default hover.enabled is false for constraint hover while definition jump still works.
+  {
+    const doc = h.makeDoc(xdcFile, () => xdcText);
+    const pos = positionAt(xdcText, xdcText.indexOf('clk_in') + 1);
+    assert.equal(h.constraintDefinitionProvider.provideDefinition(doc, pos).length, 1);
+    assert.equal(h.constraintHoverProvider.provideHover(doc, pos), null);
+  }
+  h.configValues.set('hover.enabled', true);
+
+  // Jump from each constraint format to top RTL port, and hover when hover.enabled is true.
   for (const [file, text, token] of [
     [xdcFile, xdcText, 'clk_in'],
     [sdcFile, sdcText, 'clk_in'],
@@ -629,138 +672,231 @@ test('top port CodeLens respects constraints.portCodeLens and emits jump command
   assert.equal(lenses[0].command.arguments[0].path, xdcFile);
 });
 
-test('built-in slang diagnostics filter by off/errors/all, refresh live, clear on closeProject, and configure via QuickPick', timeout, async t => {
+test('built-in slang diagnostics diff per-URI without clear(), default to activeFile with lastActiveHdlPath retention, suppress IP noise, sync LintView, and support standalone files', timeout, async t => {
   const h = createHarness(t, { 'diagnostics.slang': 'off' });
   const root = path.resolve('synthetic-v030', 'diag_proj');
   const xpr = path.join(root, 'diag_proj.xpr');
   const topFile = path.join(root, 'top_diag.sv');
+  const siblingFile = path.join(root, 'sub_unit.sv');
+  const stubFile = path.join(root, 'diag_proj.gen', 'sources_1', 'ip', 'clk_wiz_core', 'clk_wiz_core_stub.v');
   const outsideFile = path.join(root, 'other.sv');
 
   h.files.set(topFile, 'module top_diag(input logic clk);\nendmodule\n');
+  h.files.set(siblingFile, 'module sub_unit(input logic clk);\nendmodule\n');
+  h.files.set(stubFile, 'module clk_wiz_core(input clk_in1, output clk_out1);\nendmodule\n');
   h.projectData = {
     path: xpr, root, name: 'diag_proj', top: 'top_diag', warnings: [],
-    sourceFiles: [topFile], includeDirs: [], defines: [],
+    sourceFiles: [topFile, siblingFile, stubFile], includeDirs: [], defines: [],
+    ipNames: ['clk_wiz_core', 'unbuilt_fifo_ip'],
+    ipReferences: [{ path: path.join(root, 'ip', 'unbuilt_fifo_ip.xci'), artifactPaths: [stubFile] }],
     filesets: [{ name: 'sources_1', type: 'DesignSrcs' }],
-    files: [{ path: topFile, fileset: 'sources_1', exists: true, enabled: true }],
+    files: [
+      { path: topFile, fileset: 'sources_1', exists: true, enabled: true },
+      { path: siblingFile, fileset: 'sources_1', exists: true, enabled: true },
+      { path: stubFile, fileset: 'sources_1', exists: true, enabled: true, generated: true },
+    ],
   };
 
   const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } };
   h.diagnosticsData = [
     [pathToFileURL(topFile).href, [
       { severity: 1, message: 'undeclared signal', code: 'E01', range },
+      { severity: 1, message: "unknown module 'unbuilt_fifo_ip'", code: 'E-IP', range },
       { severity: 2, message: 'unused port', code: 'W01', tags: [1], range },
+    ]],
+    [pathToFileURL(siblingFile).href, [
+      { severity: 1, message: 'background sibling error', code: 'E02', range },
+    ]],
+    [pathToFileURL(stubFile).href, [
+      { severity: 1, message: 'generated stub internal noise', code: 'E-STUB', range },
     ]],
     [pathToFileURL(outsideFile).href, [
       { severity: 1, message: 'should be filtered out', range },
     ]],
   ];
 
+  h.enableBackend = true;
+  const topDoc = h.makeDoc(topFile);
+  const siblingDoc = h.makeDoc(siblingFile);
+  h.vscode.window.activeTextEditor = { document: topDoc };
+  h.vscode.window.visibleTextEditors = [{ document: topDoc }];
+
   await h.app.load(xpr);
   const col = h.diagnosticCollections.get('fpga-workbench-slang');
   assert.ok(col, 'diagnostic collection created');
   assert.equal(col.entries.size, 0, 'off mode emits no diagnostics');
+  assert.equal(col.clearCount, 0, 'startup off mode must not call clear() when empty');
 
-  // Switch to errors via config event (no reload).
+  // Switch to errors via config event (default slangScope === 'activeFile', no reload).
   h.configValues.set('diagnostics.slang', 'errors');
   h.fireConfig('diagnostics.slang');
   assert.equal(h.loads.length, 1, 'config change must not reload project');
-  assert.equal(col.entries.size, 1);
+  assert.equal(col.entries.size, 1, 'activeFile scope publishes ONLY active topFile, hiding background sibling & stub');
+  assert.equal(col.clearCount, 0, 'incremental publish must NEVER call clear()');
   const errOnly = [...col.entries.values()][0];
-  assert.equal(errOnly.length, 1);
+  assert.equal(errOnly.length, 1, 'unbuilt_fifo_ip unknown-module false positive must be suppressed');
   assert.equal(errOnly[0].source, 'FPGA Workbench (slang)');
   assert.equal(errOnly[0].message, 'undeclared signal');
   assert.equal(errOnly[0].code, 'E01');
+  assert.equal(h.lintSlangSnapshots.at(-1).mode, 'errors');
+  assert.equal(h.lintSlangSnapshots.at(-1).scope, 'activeFile');
+  assert.equal(h.lintSlangSnapshots.at(-1).diagnostics.length, 1);
 
-  // configureSlangDiagnostics QuickPick uses Global when no workspace override exists.
+  // Re-running onDiagnostics with identical payload performs ZERO set/delete/clear calls!
+  const prevSetCount = col.setCount;
+  h.backend.onDiagnostics();
+  assert.equal(col.setCount, prevSetCount, 'identical diagnostics signature must skip set()');
+  assert.equal(col.clearCount, 0);
+
+  // CRITICAL UX: Clicking into Lint tree / Problems panel sets activeTextEditor = undefined;
+  // lastActiveHdlPath MUST retain topFile diagnostics so the list never vanishes!
+  h.vscode.window.activeTextEditor = undefined;
+  h.vscode.window.visibleTextEditors = [];
+  h.events.activeEditor.fire(undefined);
+  assert.equal(col.entries.size, 1, 'diagnostics must NOT vanish when activeTextEditor is undefined');
+  assert.equal(h.lintSlangSnapshots.at(-1).activeFile, path.resolve(topFile));
+  assert.equal(col.clearCount, 0);
+
+  // Switching active tab to siblingFile deletes topFile and sets siblingFile with ZERO clear() calls!
+  h.vscode.window.activeTextEditor = { document: siblingDoc };
+  h.vscode.window.visibleTextEditors = [{ document: siblingDoc }];
+  h.events.activeEditor.fire(h.vscode.window.activeTextEditor);
+  assert.equal(col.entries.size, 1);
+  assert.equal(col.deleteCount, 1, 'previous active URI deleted cleanly');
+  assert.equal(col.clearCount, 0, 'tab switch must never call clear()');
+  assert.equal([...col.entries.values()][0][0].message, 'background sibling error');
+
+  // Switch back to topDoc and test one-step configureSlangDiagnostics QuickPick (updates both mode + scope).
+  h.vscode.window.activeTextEditor = { document: topDoc };
+  h.vscode.window.visibleTextEditors = [{ document: topDoc }];
+  h.events.activeEditor.fire(h.vscode.window.activeTextEditor);
   h.quickPickResult = items => items.find(i => i.value === 'all');
   await h.commands.get('fpgaWorkbench.configureSlangDiagnostics')();
-  assert.equal(h.configUpdates.at(-1).name, 'diagnostics.slang');
-  assert.equal(h.configUpdates.at(-1).value, 'all');
-  assert.equal(h.configUpdates.at(-1).target, h.vscode.ConfigurationTarget.Global);
+  assert.ok(h.configUpdates.some(u => u.name === 'diagnostics.slang' && u.value === 'all' && u.target === h.vscode.ConfigurationTarget.Global));
+  assert.ok(h.configUpdates.some(u => u.name === 'diagnostics.slangScope' && u.value === 'activeFile'));
   const allDiags = [...col.entries.values()][0];
   assert.equal(allDiags.length, 2);
   assert.deepEqual(allDiags[1].tags, [h.vscode.DiagnosticTag.Unnecessary]);
 
-  // Uses Workspace target when workspaceValue is already defined.
+  // Selecting 'errors:project' in QuickPick switches scope to 'project' (still suppressing generated stubFile!).
   h.configInspected.set('diagnostics.slang', { workspaceValue: 'all' });
-  h.quickPickResult = items => items.find(i => i.value === 'errors');
+  h.quickPickResult = items => items.find(i => i.value === 'errors:project');
   await h.commands.get('fpgaWorkbench.configureSlangDiagnostics')();
+  assert.equal(h.configValues.get('diagnostics.slang'), 'errors');
+  assert.equal(h.configValues.get('diagnostics.slangScope'), 'project');
   assert.equal(h.configUpdates.at(-1).target, h.vscode.ConfigurationTarget.Workspace);
-  assert.equal([...col.entries.values()][0].length, 1);
+  assert.equal(col.entries.size, 2, 'project scope includes topFile + siblingFile while suppressing generated stubFile & outsideFile');
+  assert.equal(col.clearCount, 0);
 
-  // Backend onDiagnostics callback refreshes diagnostics immediately.
+  // Backend onDiagnostics callback refreshes changed diagnostics in-place without clear().
   h.diagnosticsData = [
     [pathToFileURL(topFile).href, [
       { severity: 1, message: 'updated error', range },
     ]],
   ];
   h.backend.onDiagnostics();
+  assert.equal(col.entries.size, 1);
   assert.equal([...col.entries.values()][0][0].message, 'updated error');
+  assert.equal(col.clearCount, 0);
 
-  // closeProject clears diagnostics collection.
+  // Switching mode to 'off' calls clear() once.
+  h.quickPickResult = items => items.find(i => i.value === 'off');
+  await h.commands.get('fpgaWorkbench.configureSlangDiagnostics')();
+  assert.equal(col.entries.size, 0);
+  assert.equal(col.clearCount, 1);
+
+  // Re-enable errors and closeProject (with no active editor) removes entries cleanly; standalone file starts standalone backend.
+  h.vscode.window.activeTextEditor = undefined;
+  h.vscode.window.visibleTextEditors = [];
+  h.app.lastActiveHdlPath = undefined;
+  h.configValues.set('diagnostics.slang', 'errors');
+  h.configValues.set('diagnostics.slangScope', 'activeFile');
   await h.app.closeProject();
   assert.equal(col.entries.size, 0);
+
+  const scratchSolo = path.join(root, 'standalone_scratch.v');
+  h.files.set(scratchSolo, 'module standalone_scratch(input wire a); endmodule\n');
+  const soloDoc = h.makeDoc(scratchSolo);
+  h.vscode.window.activeTextEditor = { document: soloDoc };
+  h.vscode.window.visibleTextEditors = [{ document: soloDoc }];
+  h.events.activeEditor.fire(h.vscode.window.activeTextEditor);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(h.starts.includes('standalone_scratch.v'), 'standalone open .v file starts standalone SlangBackend without .xpr');
 });
 
-test('minimap comment headers default to zero writes, override on disable or custom font size, restore cleanly, and preserve custom user regex', timeout, async t => {
+test('minimap comment headers default to off with zero writes, write style regex when enabled, restore cleanly, and preserve custom user regex', timeout, async t => {
+  const { DEFAULT_FPGA_MINIMAP_REGEX, buildMinimapMarkRegex } = require('../src/minimap-headers');
   const h = createHarness(t);
   await h.app.minimapSyncing;
   const languages = ['verilog', 'systemverilog', 'vhdl', 'xdc', 'sdc', 'pdc', 'lpf', 'tcl'];
-  const stockRegex = '\\bMARK:\\s*(?<separator>-?)\\s*(?<label>.*)$';
 
-  // 1. Default true / 12 produces zero language config writes on startup.
+  // 1. Default false produces zero language config writes on startup.
   assert.equal(h.langConfigUpdates.length, 0);
 
-  // 2. Toggle OFF writes stock regex + font size 9 with overrideInLanguage: true across all 8 languages.
-  const offResult = await h.commands.get('fpgaWorkbench.toggleMinimapCommentHeaders')();
-  assert.equal(offResult, false);
-  assert.equal(h.configValues.get('minimap.commentHeaders'), false);
-  for (const lang of languages) {
-    assert.equal(h.langConfigGlobal.get(`${lang}:markSectionHeaderRegex`), stockRegex, lang);
-    assert.equal(h.langConfigGlobal.get(`${lang}:sectionHeaderFontSize`), 9, lang);
-  }
-  assert.ok(h.langConfigUpdates.every(u => u.overrideInLanguage === true && u.target === h.vscode.ConfigurationTarget.Global));
-
-  // 3. Toggle ON restores all 8 language overrides back to undefined.
-  h.langConfigUpdates.length = 0;
+  // 2. Toggle ON writes DEFAULT_FPGA_MINIMAP_REGEX + font size 12 with overrideInLanguage: true across all 8 languages.
   const onResult = await h.commands.get('fpgaWorkbench.toggleMinimapCommentHeaders')();
   assert.equal(onResult, true);
   assert.equal(h.configValues.get('minimap.commentHeaders'), true);
+  for (const lang of languages) {
+    assert.equal(h.langConfigGlobal.get(`${lang}:markSectionHeaderRegex`), DEFAULT_FPGA_MINIMAP_REGEX, lang);
+    assert.equal(h.langConfigGlobal.get(`${lang}:sectionHeaderFontSize`), 12, lang);
+  }
+  assert.ok(h.langConfigUpdates.every(u => u.overrideInLanguage === true && u.target === h.vscode.ConfigurationTarget.Global));
+
+  // 3. Custom font size while ON updates sectionHeaderFontSize across all 8 languages.
+  h.langConfigUpdates.length = 0;
+  h.configValues.set('minimap.sectionHeaderFontSize', 15);
+  h.fireConfig('minimap.sectionHeaderFontSize');
+  await h.app.minimapSyncing;
+  for (const lang of languages) {
+    assert.equal(h.langConfigGlobal.get(`${lang}:markSectionHeaderRegex`), DEFAULT_FPGA_MINIMAP_REGEX, lang);
+    assert.equal(h.langConfigGlobal.get(`${lang}:sectionHeaderFontSize`), 15, lang);
+  }
+
+  // 4. Toggle OFF restores all 8 language overrides back to undefined and clears minimapManaged.
+  h.langConfigUpdates.length = 0;
+  const offResult = await h.commands.get('fpgaWorkbench.toggleMinimapCommentHeaders')();
+  assert.equal(offResult, false);
+  assert.equal(h.configValues.get('minimap.commentHeaders'), false);
   for (const lang of languages) {
     assert.equal(h.langConfigGlobal.has(`${lang}:markSectionHeaderRegex`), false, lang);
     assert.equal(h.langConfigGlobal.has(`${lang}:sectionHeaderFontSize`), false, lang);
   }
   assert.equal(h.globalState.get('minimapManaged'), undefined);
 
-  // 4. Custom font size updates sectionHeaderFontSize across all 8 languages without overriding markSectionHeaderRegex.
-  h.langConfigUpdates.length = 0;
-  h.configValues.set('minimap.sectionHeaderFontSize', 15);
-  h.fireConfig('minimap.sectionHeaderFontSize');
-  await h.app.minimapSyncing;
-  for (const lang of languages) {
-    assert.equal(h.langConfigGlobal.has(`${lang}:markSectionHeaderRegex`), false, lang);
-    assert.equal(h.langConfigGlobal.get(`${lang}:sectionHeaderFontSize`), 15, lang);
-  }
-
-  // Restore font size back to default 12.
+  // 5. User-custom regex on [verilog] is preserved when toggling ON and back OFF.
   h.configValues.set('minimap.sectionHeaderFontSize', 12);
-  h.fireConfig('minimap.sectionHeaderFontSize');
-  await h.app.minimapSyncing;
-  for (const lang of languages) {
-    assert.equal(h.langConfigGlobal.has(`${lang}:sectionHeaderFontSize`), false, lang);
-  }
-
-  // 5. User-custom regex on [verilog] is preserved when toggling OFF and back ON.
   const customRegex = '// CUSTOM:(?<label>.*)$';
   h.langConfigGlobal.set('verilog:markSectionHeaderRegex', customRegex);
   await h.commands.get('fpgaWorkbench.toggleMinimapCommentHeaders')();
   assert.equal(h.langConfigGlobal.get('verilog:markSectionHeaderRegex'), customRegex);
   for (const lang of languages.filter(l => l !== 'verilog')) {
-    assert.equal(h.langConfigGlobal.get(`${lang}:markSectionHeaderRegex`), stockRegex, lang);
+    assert.equal(h.langConfigGlobal.get(`${lang}:markSectionHeaderRegex`), DEFAULT_FPGA_MINIMAP_REGEX, lang);
   }
   await h.commands.get('fpgaWorkbench.toggleMinimapCommentHeaders')();
   assert.equal(h.langConfigGlobal.get('verilog:markSectionHeaderRegex'), customRegex);
   for (const lang of languages.filter(l => l !== 'verilog')) {
     assert.equal(h.langConfigGlobal.has(`${lang}:markSectionHeaderRegex`), false, lang);
   }
+
+  // 6. configureMinimapCommentHeaders updates commentStyles and auto-enables commentHeaders; cursor defaults match spec.
+  h.langConfigGlobal.delete('verilog:markSectionHeaderRegex');
+  h.quickPickResult = items => items.filter(i => i.value === 'block' || i.value === 'divider');
+  const configured = await h.commands.get('fpgaWorkbench.configureMinimapCommentHeaders')();
+  assert.deepEqual(configured, { enabled: true, styles: ['block', 'divider'] });
+  const expectedComboRegex = buildMinimapMarkRegex(['block', 'divider']);
+  for (const lang of languages) {
+    assert.equal(h.langConfigGlobal.get(`${lang}:markSectionHeaderRegex`), expectedComboRegex, lang);
+  }
+
+  assert.ok(h.cursorGuides, 'activate() must return cursorGuides');
+  const cursorSnap = h.cursorGuides.snapshot();
+  assert.equal(cursorSnap.config.enabled, true);
+  assert.equal(cursorSnap.config.style, 'block');
+  assert.equal(cursorSnap.config.cursorStyle, 'inherit');
+  assert.equal(cursorSnap.config.inlinePosition, false);
+  assert.equal(cursorSnap.config.statusBar, false);
+  assert.equal(await h.commands.get('fpgaWorkbench.toggleCursorGuides')(), false);
+  assert.equal(await h.commands.get('fpgaWorkbench.toggleCursorGuides')(), true);
+  assert.equal(typeof h.commands.get('fpgaWorkbench.configureCursorGuides'), 'function');
 });

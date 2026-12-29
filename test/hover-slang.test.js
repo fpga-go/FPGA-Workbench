@@ -485,6 +485,7 @@ test('SlangBackend hover resolves elaborated width and getDiagnostics/onDiagnost
       ])
     });
     assert.equal(started, true, `SlangBackend failed to start: ${backend.status}`);
+    assert.equal(backend.documents.size, 0, 'Closed UTF-8 source files must be compiled from project.f without startup didOpen flooding');
 
     // Wait briefly for publishDiagnostics notification if not already delivered.
     let diagTimer;

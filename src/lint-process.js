@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { TextDecoder } = require('node:util');
+const { discoverInstalledEdaTools } = require('./eda-toolchains');
 
 const TOOL_NAMES = Object.freeze({ iverilog: 'iverilog', modelsim: 'vlog', xsim: 'xvlog' });
 const envKey = (env, name) => Object.keys(env).find(key => key.toLowerCase() === name.toLowerCase()) || name;
@@ -82,16 +83,54 @@ async function findOnPath(backend, inherited, requireCompanion = false) {
   return undefined;
 }
 
-// Discovery inspects only inherited PATH entries. It neither launches candidates
-// nor consults configured paths or installation variables or scans registry/drive trees.
+async function resolveScannedCandidate(backend, candidate, inherited, requireCompanion = false) {
+  if (!candidate?.executable) return undefined;
+  if (backend === 'xsim') {
+    return resolveXsim(candidate.root || candidate.executable, inherited);
+  }
+  if (!await regularFile(candidate.executable)) return undefined;
+  if (
+    backend === 'modelsim' &&
+    requireCompanion &&
+    !await regularFile(path.join(path.dirname(candidate.executable), process.platform === 'win32' ? 'vlib.exe' : 'vlib'))
+  ) {
+    return undefined;
+  }
+  return { executable: candidate.executable, env: { ...inherited } };
+}
+
+// Discovery inspects inherited PATH entries first. When options.scanInstalled is enabled
+// (used by the runtime Lint controller), missing backends fall back to common local EDA installs.
 async function discoverLintTools(options = {}) {
   const inherited = options.env || process.env;
-  const discovered = [];
+  const byBackend = new Map();
   for (const backend of ['iverilog', 'xsim', 'modelsim']) {
     const tool = await findOnPath(backend, inherited, true);
-    if (tool) discovered.push({ backend, ...tool });
+    if (tool) byBackend.set(backend, { backend, ...tool });
   }
-  return discovered;
+  if (options.scanInstalled && byBackend.size < 3) {
+    try {
+      const scanned = await discoverInstalledEdaTools({
+        env: inherited,
+        roots: options.roots,
+        fsApi: options.fsApi,
+        platform: options.platform,
+        editorSettings: options.editorSettings,
+        preferredVivadoVersion: options.preferredVivadoVersion,
+      });
+      for (const backend of ['iverilog', 'xsim', 'modelsim']) {
+        if (byBackend.has(backend)) continue;
+        for (const candidate of scanned?.[backend] || []) {
+          const resolved = await resolveScannedCandidate(backend, candidate, inherited, true);
+          if (resolved) {
+            byBackend.set(backend, { backend, ...resolved });
+            break;
+          }
+        }
+      }
+    } catch {}
+  }
+  return ['iverilog', 'xsim', 'modelsim'].map(b => byBackend.get(b)).filter(Boolean);
 }
 
 // Only tool executables are launched. Windows batch files are never passed to a shell.
@@ -124,6 +163,22 @@ async function resolveLintExecutable(backend, configured = '', options = {}) {
       const resolved = await resolveXsim(root, inherited);
       if (resolved) return resolved;
     }
+  }
+  if (options.scanInstalled) {
+    try {
+      const scanned = await discoverInstalledEdaTools({
+        env: inherited,
+        roots: options.roots,
+        fsApi: options.fsApi,
+        platform: options.platform,
+        editorSettings: options.editorSettings,
+        preferredVivadoVersion: options.preferredVivadoVersion,
+      });
+      for (const candidate of scanned?.[backend] || []) {
+        const resolved = await resolveScannedCandidate(backend, candidate, inherited, backend === 'modelsim');
+        if (resolved) return resolved;
+      }
+    } catch {}
   }
   throw failure('LINT_TOOL_MISSING', `找不到 ${name}。请安装工具或设置工具路径。`);
 }

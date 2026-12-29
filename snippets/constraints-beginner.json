@@ -1,0 +1,56 @@
+{
+  "XDC/SDC 主时钟周期约束": {
+    "prefix": "fpga-xdc-clk",
+    "body": [
+      "# 主时钟约束：周期 ${1:10.000} ns",
+      "create_clock -period ${1:10.000} -name ${2:sys_clk} [get_ports {${3:clk}}]$0"
+    ],
+    "description": "Vivado XDC / 标准 SDC 主时钟周期约束 (create_clock)"
+  },
+  "Vivado XDC 管脚与电平约束": {
+    "prefix": "fpga-xdc-pin",
+    "body": [
+      "set_property -dict { PACKAGE_PIN ${1:R4} IOSTANDARD ${2:LVCMOS33} } [get_ports {${3:port_name}}]$0"
+    ],
+    "description": "Vivado XDC 顶层端口物理管脚分配与 IO 电平标准约束"
+  },
+  "XDC/SDC 异步时钟组约束": {
+    "prefix": "fpga-xdc-async",
+    "body": [
+      "# 异步跨时钟域隔离约束",
+      "set_clock_groups -asynchronous -group [get_clocks {${1:clk_a}}] -group [get_clocks {${2:clk_b}}]$0"
+    ],
+    "description": "Vivado XDC / 标准 SDC 异步时钟组时序隔离约束 (set_clock_groups -asynchronous)"
+  },
+  "Quartus QSF 管脚与电平约束": {
+    "prefix": "fpga-qsf-pin",
+    "body": [
+      "set_location_assignment PIN_${1:E1} -to ${2:port_name}",
+      "set_instance_assignment -name IO_STANDARD \"${3:3.3-V LVTTL}\" -to ${2:port_name}$0"
+    ],
+    "description": "Intel/Altera Quartus QSF 顶层管脚分配与 IO 电平标准约束"
+  },
+  "高云 Gowin CST 管脚与电平约束": {
+    "prefix": "fpga-cst-pin",
+    "body": [
+      "IO_LOC \"${1:port_name}\" ${2:10};",
+      "IO_PORT \"${1:port_name}\" IO_TYPE=${3:LVCMOS33} PULL_MODE=${4:NONE};$0"
+    ],
+    "description": "高云 Gowin CST 顶层物理管脚分配与 IO 属性约束"
+  },
+  "Lattice LPF 管脚与电平约束": {
+    "prefix": "fpga-lpf-pin",
+    "body": [
+      "LOCATE COMP \"${1:port_name}\" SITE \"${2:A1}\";",
+      "IOBUF PORT \"${1:port_name}\" IO_TYPE=${3:LVCMOS33};$0"
+    ],
+    "description": "Lattice Diamond LPF 顶层物理管脚分配与 IO 电平约束"
+  },
+  "Microchip PDC 管脚与电平约束": {
+    "prefix": "fpga-pdc-pin",
+    "body": [
+      "set_io -port_name {${1:port_name}} -pin_name ${2:A1} -io_std ${3:LVCMOS33} -DIRECTION ${4:INPUT}$0"
+    ],
+    "description": "Microchip Libero PDC 顶层物理管脚与 IO 电平约束"
+  }
+}

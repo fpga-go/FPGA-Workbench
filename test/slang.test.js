@@ -8,7 +8,7 @@ const os = require('node:os');
 const { pathToFileURL, fileURLToPath } = require('node:url');
 const { StdioLsp } = require('../src/lsp');
 const { HdlIndex } = require('../src/indexer');
-const { decodeSource, semanticFilelist, resolveElaboratedDefinition, resolveElaboratedParentConnections } = require('../src/slang');
+const { SlangBackend, decodeSource, isNativeUtf8Buffer, semanticFilelist, resolveElaboratedDefinition, resolveElaboratedParentConnections } = require('../src/slang');
 const sameUri = (left, right) => {
   const key = uri => { const value = path.resolve(fileURLToPath(uri)); return process.platform === 'win32' ? value.toLowerCase() : value; };
   return key(left) === key(right);
@@ -353,3 +353,367 @@ test('parameter summaries require an elaborated Param member and a unique uncond
   member.kind='Port';assert.deepEqual(await request(),[]);member.kind='Param';
   parentText='module top; child #(.W(11), .W(12)) u(); endmodule';assert.deepEqual(await request(),[]);
 });
+
+test('isNativeUtf8Buffer distinguishes ASCII/UTF-8 from GB18030 and UTF-16 BOM buffers', () => {
+  assert.equal(isNativeUtf8Buffer(Buffer.from('module clean_ascii; endmodule\n', 'utf8')), true);
+  assert.equal(isNativeUtf8Buffer(Buffer.from('// UTF-8 中文注释\nmodule utf8_mod; endmodule\n', 'utf8')), true);
+  assert.equal(isNativeUtf8Buffer(Buffer.from('\uFEFF// UTF-8 BOM 中文\n', 'utf8')), true);
+  // Explicit gb18030 setting treats high-byte files as needing GB18030 decode
+  assert.equal(isNativeUtf8Buffer(Buffer.from('// 中文\n', 'utf8'), 'gb18030'), false);
+  // GBK bytes for "中文"
+  assert.equal(isNativeUtf8Buffer(Buffer.from([0x2f, 0x2f, 0x20, 0xd6, 0xd0, 0xce, 0xc4, 0x0a])), false);
+  // UTF-16LE and UTF-16BE BOMs
+  assert.equal(isNativeUtf8Buffer(Buffer.from([0xff, 0xfe, 0x6d, 0x00])), false);
+  assert.equal(isNativeUtf8Buffer(Buffer.from([0xfe, 0xff, 0x00, 0x6d])), false);
+});
+
+test('SlangBackend deduplicates identical publishDiagnostics payloads and coalesces 300-URI bursts into one notification', async () => {
+  let notifyCount = 0;
+  const backend = new SlangBackend({ diagDebounceMs: 30 });
+  backend.onDiagnostics = () => { notifyCount++; };
+
+  const sampleDiag = [{
+    range: { start: { line: 2, character: 4 }, end: { line: 2, character: 12 } },
+    severity: 1,
+    message: "use of undeclared identifier 'missing_bus'",
+  }];
+
+  // Simulate a 300-file compile burst
+  for (let i = 0; i < 300; i++) {
+    backend.handlePublishDiagnostics({
+      uri: `file:///synth/mod_${i}.sv`,
+      diagnostics: i === 0 ? sampleDiag : [],
+    });
+  }
+  assert.equal(notifyCount, 0, 'Burst must be debounced before timer fires');
+  await new Promise(resolve => setTimeout(resolve, 65));
+  assert.equal(notifyCount, 1, 'Entire 300-file burst must coalesce into a single onDiagnostics callback');
+  assert.equal(backend.diagnostics.size, 300);
+
+  // Re-emitting identical diagnostics across all 300 URIs must trigger ZERO callbacks
+  for (let i = 0; i < 300; i++) {
+    backend.handlePublishDiagnostics({
+      uri: `file:///synth/mod_${i}.sv`,
+      diagnostics: i === 0 ? sampleDiag : [],
+    });
+  }
+  await new Promise(resolve => setTimeout(resolve, 65));
+  assert.equal(notifyCount, 1, 'Identical diagnostic payloads must be suppressed');
+
+  // Changing 1 URI's diagnostics triggers exactly 1 new callback (or immediate via flushDiagnosticsNotify)
+  backend.handlePublishDiagnostics({
+    uri: 'file:///synth/mod_0.sv',
+    diagnostics: [],
+  });
+  backend.flushDiagnosticsNotify();
+  assert.equal(notifyCount, 2);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(notifyCount, 2);
+  await backend.stop();
+});
+
+function createMockVscodeHarness(initialDocs = [], configValues = {}) {
+  const openListeners = [];
+  const changeListeners = [];
+  const saveListeners = [];
+  const closeListeners = [];
+  class Position {
+    constructor(line, character) { this.line = line; this.character = character; }
+  }
+  class Range {
+    constructor(sl, sc, el, ec) {
+      this.start = typeof sl === 'object' ? sl : new Position(sl, sc);
+      this.end = typeof sl === 'object' ? sc : new Position(el, ec);
+    }
+  }
+  class Location {
+    constructor(uri, range) { this.uri = uri; this.range = range; }
+  }
+  const Uri = {
+    file: fsPath => {
+      const resolved = path.resolve(fsPath);
+      const href = pathToFileURL(resolved).href;
+      return { scheme: 'file', fsPath: resolved, toString: () => href };
+    },
+    parse: raw => {
+      const fsPath = raw.startsWith('file:') ? fileURLToPath(raw) : raw;
+      return { scheme: 'file', fsPath: path.resolve(fsPath), toString: () => raw };
+    },
+  };
+  const textDocuments = [...initialDocs];
+  return {
+    vscode: {
+      Position,
+      Range,
+      Location,
+      Uri,
+      workspace: {
+        textDocuments,
+        getConfiguration: () => ({
+          get: (k, fallback) => (Object.hasOwn(configValues, k) ? configValues[k] : fallback),
+        }),
+        openTextDocument: async uri => ({ uri, getText: () => '' }),
+        onDidOpenTextDocument: fn => { openListeners.push(fn); return { dispose() {} }; },
+        onDidChangeTextDocument: fn => { changeListeners.push(fn); return { dispose() {} }; },
+        onDidSaveTextDocument: fn => { saveListeners.push(fn); return { dispose() {} }; },
+        onDidCloseTextDocument: fn => { closeListeners.push(fn); return { dispose() {} }; },
+      },
+      window: {
+        showTextDocument: async () => ({}),
+      },
+    },
+    makeDoc(filePath, initialText, isDirty = false) {
+      let currentText = initialText;
+      return {
+        uri: Uri.file(filePath),
+        isDirty,
+        getText: () => currentText,
+        setText(next) { currentText = next; this.isDirty = true; },
+      };
+    },
+    fireOpen(doc) {
+      if (!textDocuments.includes(doc)) textDocuments.push(doc);
+      for (const fn of openListeners) fn(doc);
+    },
+    fireChange(doc) {
+      for (const fn of changeListeners) fn({ document: doc });
+    },
+    fireClose(doc) {
+      const idx = textDocuments.indexOf(doc);
+      if (idx >= 0) textDocuments.splice(idx, 1);
+      for (const fn of closeListeners) fn(doc);
+    },
+  };
+}
+
+test('SlangBackend skips startup didOpen on closed UTF-8 files, decodes closed GBK files, and live-diagnoses external & edited open .v/.sv files',
+  { skip: process.platform !== 'win32', timeout: 30000 }, async t => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'fpga-slang-perf-'));
+    const storage = path.join(base, 'storage');
+    const sources = path.join(base, 'sources');
+    await fs.mkdir(storage, { recursive: true });
+    await fs.mkdir(sources, { recursive: true });
+
+    const topPath = path.join(sources, 'synth_top.sv');
+    const utf8CleanPath = path.join(sources, 'synth_alu.v');
+    const utf8ErrPath = path.join(sources, 'synth_fifo.v');
+    const gbkLeafPath = path.join(sources, 'synth_gbk_leaf.v');
+    const openCtrlPath = path.join(sources, 'synth_open_ctrl.v');
+    const externalPath = path.join(sources, 'external_scratch.v');
+
+    await fs.writeFile(topPath, [
+      '// UTF-8 顶层模块',
+      'module synth_top(input logic clk_i, output logic [7:0] sum_o);',
+      '  logic leaf_ok, ctrl_ok, fifo_ok;',
+      '  synth_alu u_alu(.clk_i(clk_i), .sum_o(sum_o));',
+      '  synth_gbk_leaf u_gbk(.clk_i(clk_i), .ok_o(leaf_ok));',
+      '  synth_open_ctrl u_ctrl(.clk_i(clk_i), .ok_o(ctrl_ok));',
+      '  synth_fifo u_fifo(.clk_i(clk_i), .ok_o(fifo_ok));',
+      'endmodule',
+      '',
+    ].join('\n'), 'utf8');
+
+    await fs.writeFile(utf8CleanPath, [
+      'module synth_alu(input wire clk_i, output reg [7:0] sum_o);',
+      '  always @(posedge clk_i) sum_o <= sum_o + 8\'d1;',
+      'endmodule',
+      '',
+    ].join('\n'), 'utf8');
+
+    await fs.writeFile(utf8ErrPath, [
+      'module synth_fifo(input wire clk_i, output wire ok_o);',
+      '  assign ok_o = undeclared_closed_utf8_sig;',
+      'endmodule',
+      '',
+    ].join('\n'), 'utf8');
+
+    // Write GBK-encoded Chinese comment bytes (0xD6 0xD0 0xCE 0xC4 = "中文")
+    await fs.writeFile(gbkLeafPath, Buffer.concat([
+      Buffer.from('// '),
+      Buffer.from([0xd6, 0xd0, 0xce, 0xc4]),
+      Buffer.from('\nmodule synth_gbk_leaf(input wire clk_i, output wire ok_o);\n  assign ok_o = clk_i;\nendmodule\n'),
+    ]));
+
+    const openCtrlInitial = [
+      'module synth_open_ctrl(input wire clk_i, output wire ok_o);',
+      '  assign ok_o = clk_i;',
+      'endmodule',
+      '',
+    ].join('\n');
+    await fs.writeFile(openCtrlPath, openCtrlInitial, 'utf8');
+
+    const externalInitial = [
+      'module external_scratch(input wire a_i, output wire y_o);',
+      '  assign y_o = undeclared_external_sig;',
+      'endmodule',
+      '',
+    ].join('\n');
+    await fs.writeFile(externalPath, externalInitial, 'utf8');
+
+    const harness = createMockVscodeHarness([], { 'diagnostics.slang': 'all' });
+    const openCtrlDoc = harness.makeDoc(openCtrlPath, openCtrlInitial, false);
+    harness.vscode.workspace.textDocuments.push(openCtrlDoc);
+
+    const backend = new SlangBackend({ syncDelayMs: 40, diagDebounceMs: 40, liveFlushDelayMs: 60 });
+    t.after(async () => {
+      await backend.stop();
+      await fs.rm(base, { recursive: true, force: true });
+    });
+
+    const waitForDiagMatch = (predicate, timeoutMs = 5000) => new Promise((resolve, reject) => {
+      if (predicate(backend.getDiagnostics())) { resolve(); return; }
+      const deadline = setTimeout(() => reject(new Error(`Timed out waiting for diagnostics: ${JSON.stringify(backend.getDiagnostics())}`)), timeoutMs);
+      const prev = backend.onDiagnostics;
+      backend.onDiagnostics = () => {
+        prev?.();
+        if (predicate(backend.getDiagnostics())) {
+          clearTimeout(deadline);
+          backend.onDiagnostics = prev;
+          resolve();
+        }
+      };
+    });
+
+    const started = await backend.start({
+      vscode: harness.vscode,
+      context: { extensionPath: path.resolve(__dirname, '..'), globalStorageUri: { fsPath: storage } },
+      project: {
+        name: 'synth-perf-proj',
+        path: path.join(sources, 'synth_perf.xpr'),
+        top: 'synth_top',
+        sourceFiles: [topPath, utf8CleanPath, utf8ErrPath, gbkLeafPath, openCtrlPath],
+        includeDirs: [],
+        defines: [],
+      },
+      output: { appendLine() {} },
+      onChange: () => {},
+      onDiagnostics: () => {},
+    });
+    assert.equal(started, true, `Backend failed to start: ${backend.status}`);
+
+    // 1. ONLY the 1 open tab + 1 closed GBK file received didOpen; all 3 closed UTF-8 files were skipped!
+    assert.equal(backend.documents.size, 2, `Expected exactly 2 didOpen docs, got ${[...backend.documents.keys()].join(', ')}`);
+    const openedKeys = [...backend.documents.keys()].map(u => path.basename(fileURLToPath(u)).toLowerCase()).sort();
+    assert.deepEqual(openedKeys, ['synth_gbk_leaf.v', 'synth_open_ctrl.v']);
+
+    // 2. Closed UTF-8 error file still gets compiled from project.f and emits diagnostics!
+    await waitForDiagMatch(entries => entries.some(([uri, list]) =>
+      sameUri(uri, pathToFileURL(utf8ErrPath).href) &&
+      list.some(d => /undeclared_closed_utf8_sig/i.test(d.message))
+    ));
+
+    // 3. Hierarchy includes both closed UTF-8 and closed GBK child instances
+    const children = await backend.hierarchy('synth_top');
+    const instNames = children.map(c => c.instName);
+    assert.ok(instNames.includes('u_alu'));
+    assert.ok(instNames.includes('u_gbk'));
+
+    // 4. External open .v file outside project.sourceFiles gets live diagnostics via syncExternalDocument!
+    const extDoc = harness.makeDoc(externalPath, externalInitial, false);
+    assert.equal(backend.syncExternalDocument(extDoc), true);
+    await waitForDiagMatch(entries => entries.some(([uri, list]) =>
+      sameUri(uri, pathToFileURL(externalPath).href) &&
+      list.some(d => /undeclared_external_sig/i.test(d.message))
+    ));
+
+    // 5. Live typing edit in open member file updates diagnostics without saving or hover!
+    backend.setLiveDiagnostics(true);
+    openCtrlDoc.setText([
+      'module synth_open_ctrl(input wire clk_i, output wire ok_o);',
+      '  assign ok_o = live_typed_missing_wire;',
+      'endmodule',
+      '',
+    ].join('\n'));
+    harness.fireChange(openCtrlDoc);
+    await waitForDiagMatch(entries => entries.some(([uri, list]) =>
+      sameUri(uri, pathToFileURL(openCtrlPath).href) &&
+      list.some(d => /live_typed_missing_wire/i.test(d.message))
+    ));
+
+    // External open file ALSO retains its diagnostics after member live flushDesign()!
+    assert.ok(backend.getDiagnostics().some(([uri, list]) =>
+      sameUri(uri, pathToFileURL(externalPath).href) &&
+      list.some(d => /undeclared_external_sig/i.test(d.message))
+    ));
+
+    // 6. Live typing fix in external open file clears the external error!
+    extDoc.setText('module external_scratch(input wire a_i, output wire y_o); assign y_o = a_i; endmodule\n');
+    harness.fireChange(extDoc);
+    await waitForDiagMatch(entries => entries.some(([uri, list]) =>
+      sameUri(uri, pathToFileURL(externalPath).href) && list.length === 0
+    ));
+
+    // 7. Closing external file removes its diagnostics entry cleanly
+    harness.fireClose(extDoc);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(
+      backend.getDiagnostics().some(([uri]) => sameUri(uri, pathToFileURL(externalPath).href)),
+      false
+    );
+  });
+
+test('SlangBackend sends zero startup didOpen/didSave when nonUtf8Files is empty and no HDL tabs are open',
+  { skip: process.platform !== 'win32', timeout: 30000 }, async t => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'fpga-slang-zero-open-'));
+    const storage = path.join(base, 'storage');
+    const sources = path.join(base, 'sources');
+    await fs.mkdir(storage, { recursive: true });
+    await fs.mkdir(sources, { recursive: true });
+
+    const singlePath = path.join(sources, 'standalone_unit.sv');
+    await fs.writeFile(singlePath, [
+      'module standalone_unit(input logic clk_i, output logic err_o);',
+      '  assign err_o = missing_standalone_net;',
+      'endmodule',
+      '',
+    ].join('\n'), 'utf8');
+
+    const harness = createMockVscodeHarness([], { 'diagnostics.slang': 'errors' });
+    const backend = new SlangBackend({ diagDebounceMs: 30 });
+    t.after(async () => {
+      await backend.stop();
+      await fs.rm(base, { recursive: true, force: true });
+    });
+
+    let diagResolved = false;
+    let resolveDiag;
+    const ready = new Promise(resolve => { resolveDiag = resolve; });
+
+    const started = await backend.start({
+      vscode: harness.vscode,
+      context: { extensionPath: path.resolve(__dirname, '..'), globalStorageUri: { fsPath: storage } },
+      project: {
+        name: 'standalone_unit',
+        path: singlePath,
+        root: sources,
+        sourceFiles: [singlePath],
+      },
+      nonUtf8Files: new Set(),
+      output: { appendLine() {} },
+      onChange: () => {},
+      onDiagnostics: () => {
+        if (!diagResolved && backend.getDiagnostics().some(([, list]) => list.length > 0)) {
+          diagResolved = true;
+          resolveDiag();
+        }
+      },
+    });
+    assert.equal(started, true);
+    assert.equal(backend.documents.size, 0, 'Expected zero open LSP buffers when all files are closed UTF-8');
+    assert.equal(backend.designDirty, undefined);
+
+    let fallbackTimer;
+    await Promise.race([
+      ready,
+      new Promise(resolve => { fallbackTimer = setTimeout(resolve, 4000); }),
+    ]);
+    clearTimeout(fallbackTimer);
+    assert.ok(
+      backend.getDiagnostics().some(([uri, list]) =>
+        sameUri(uri, pathToFileURL(singlePath).href) &&
+        list.some(d => /missing_standalone_net/i.test(d.message))
+      ),
+      'Expected diagnostics from project.f even with zero startup didOpen/didSave'
+    );
+  });
+

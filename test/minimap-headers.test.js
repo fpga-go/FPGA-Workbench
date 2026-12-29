@@ -6,6 +6,7 @@ const { before, after, test } = require('node:test');
 const textmate = require('vscode-textmate');
 const oniguruma = require('vscode-oniguruma');
 const { minimatch } = require('minimatch');
+const { DEFAULT_FPGA_MINIMAP_REGEX } = require('../src/minimap-headers');
 
 const root = path.resolve(__dirname, '..');
 const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
@@ -139,7 +140,7 @@ test('folding markers leave Chinese titles intact and endregion has a strict wor
 
 test('declarative integration ships snippets and language-scoped minimap comment header defaults', () => {
   const contributions = manifest.contributes.snippets.filter(item => languages.includes(item.language));
-  assert.deepEqual(contributions.map(item => item.language).sort(), [...languages].sort());
+  assert.deepEqual([...new Set(contributions.map(item => item.language))].sort(), [...languages].sort());
   const ignore = fs.readFileSync(path.join(root, '.vscodeignore'), 'utf8').split(/\r?\n/);
   for (const contribution of contributions) {
     const relative = contribution.path.replace(/^\.\//, '');
@@ -155,36 +156,41 @@ test('declarative integration ships snippets and language-scoped minimap comment
   const expectedLangKeys = ['[lpf]', '[pdc]', '[sdc]', '[systemverilog]', '[tcl]', '[verilog]', '[vhdl]', '[xdc]'];
   assert.deepEqual(Object.keys(defaults).sort(), expectedLangKeys);
   assert.equal(defaults['editor.minimap.enabled'], undefined, 'Must not modify top-level minimap visibility');
-  const regexSet = new Set();
   for (const key of expectedLangKeys) {
     const entry = defaults[key];
-    assert.equal(entry['editor.minimap.showRegionSectionHeaders'], true, key);
-    assert.equal(entry['editor.minimap.showMarkSectionHeaders'], true, key);
-    assert.equal(entry['editor.minimap.sectionHeaderFontSize'], 12, key);
-    assert.equal(typeof entry['editor.minimap.markSectionHeaderRegex'], 'string', key);
-    regexSet.add(entry['editor.minimap.markSectionHeaderRegex']);
+    assert.deepEqual(entry, {
+      'editor.minimap.showRegionSectionHeaders': true,
+      'editor.minimap.showMarkSectionHeaders': true,
+    }, key);
   }
-  assert.equal(regexSet.size, 1, 'All FPGA languages share the same minimap mark regex');
-  const pattern = [...regexSet][0];
-  const execSingle = line => {
+  const pattern = DEFAULT_FPGA_MINIMAP_REGEX;
+  const execText = text => {
     const re = new RegExp(pattern, 'gdm');
-    return re.exec(line);
+    return re.exec(text);
   };
-  assert.equal(execSingle(''), null, 'Regex must never match an empty string');
-  for (const [line, expectedLabel, expectedSep] of [
-    ['// 接收状态机', '接收状态机', undefined],
-    ['  // 1. 时钟与复位', '1. 时钟与复位', undefined],
-    ['// === 报文解析 ===', '报文解析', undefined],
+  assert.equal(execText(''), null, 'Regex must never match an empty string');
+  for (const [text, expectedLabel, expectedSep] of [
+    ['/**** 接收状态机 ****/', '接收状态机', undefined],
+    ['/* 1. 时钟与复位 */', '1. 时钟与复位', undefined],
+    ['/** === 报文解析 === **/', '报文解析', undefined],
+    ['/****************\n * 三行星号框标题\n ****************/', '三行星号框标题', undefined],
+    ['# /**** 主时钟约束 ****/', '主时钟约束', undefined],
     ['// MARK: - 发送控制', '发送控制', '-'],
-    ['-- 状态机控制', '状态机控制', undefined],
-    ['# 主时钟约束', '主时钟约束', undefined],
   ]) {
-    const m = execSingle(line);
-    assert.ok(m, `Expected match for: ${line}`);
-    assert.equal(m.groups.label, expectedLabel, line);
-    assert.equal(m.groups.separator || undefined, expectedSep, line);
+    const m = execText(text);
+    assert.ok(m, `Expected match for: ${text}`);
+    assert.equal(m.groups.label, expectedLabel, text);
+    assert.equal(m.groups.separator || undefined, expectedSep, text);
   }
-  for (const line of [
+  for (const text of [
+    '// 接收状态机',
+    '  // 1. 时钟与复位',
+    '// === 报文解析 ===',
+    '-- 状态机控制',
+    '# 主时钟约束',
+    '/***/',
+    '/* ==== */',
+    '/*\n * Module: top\n * Author: fpga\n */',
     '// ---',
     '// ====',
     '-- ****',
@@ -202,10 +208,36 @@ test('declarative integration ships snippets and language-scoped minimap comment
     "-- sig <= '0';",
     '-- cnt := cnt + 1',
   ]) {
-    assert.equal(execSingle(line), null, `Expected rejection for: ${line}`);
+    assert.equal(execText(text), null, `Expected rejection for: ${text}`);
   }
   const props = manifest.contributes.configuration.properties;
-  assert.equal(props['fpgaWorkbench.minimap.commentHeaders'].default, true);
+  assert.equal(props['fpgaWorkbench.hover.enabled'].default, false);
+  assert.equal(props['fpgaWorkbench.constraints.portCodeLens'].default, false);
+  assert.equal(props['fpgaWorkbench.minimap.commentHeaders'].default, false);
+  assert.match(props['fpgaWorkbench.minimap.commentHeaders'].markdownDescription, /#fpgaWorkbench\.minimap\.commentStyles#/);
+  assert.deepEqual(props['fpgaWorkbench.minimap.commentStyles'].default, ['block']);
+  assert.deepEqual(props['fpgaWorkbench.minimap.commentStyles'].items.enum, ['block', 'divider', 'line']);
+  assert.match(props['fpgaWorkbench.minimap.commentStyles'].markdownDescription, /第一步/);
+  assert.match(props['fpgaWorkbench.minimap.commentStyles'].markdownDescription, /第二步/);
+  assert.match(props['fpgaWorkbench.minimap.commentStyles'].markdownDescription, /#fpgaWorkbench\.minimap\.commentHeaders#/);
   assert.equal(props['fpgaWorkbench.minimap.sectionHeaderFontSize'].default, 12);
-  assert.ok(manifest.contributes.commands.some(c => c.command === 'fpgaWorkbench.toggleMinimapCommentHeaders'));
+  assert.equal(props['fpgaWorkbench.cursor.enabled'].default, true);
+  assert.equal(props['fpgaWorkbench.cursor.cursorStyle'].default, 'inherit');
+  assert.deepEqual(props['fpgaWorkbench.cursor.cursorStyle'].enum, ['inherit', 'block', 'outline']);
+  assert.equal(props['fpgaWorkbench.cursor.horizontal'].default, true);
+  assert.equal(props['fpgaWorkbench.cursor.vertical'].default, true);
+  assert.equal(props['fpgaWorkbench.cursor.style'].default, 'block');
+  assert.deepEqual(props['fpgaWorkbench.cursor.style'].enum, ['block', 'crosshair', 'line']);
+  assert.equal(props['fpgaWorkbench.cursor.scope'].default, 'fpga');
+  assert.equal(props['fpgaWorkbench.cursor.inlinePosition'].default, false);
+  assert.equal(props['fpgaWorkbench.cursor.statusBar'].default, false);
+  assert.equal(props['fpgaWorkbench.cursor.color'].default, '');
+  for (const cmd of [
+    'fpgaWorkbench.toggleMinimapCommentHeaders',
+    'fpgaWorkbench.configureMinimapCommentHeaders',
+    'fpgaWorkbench.toggleCursorGuides',
+    'fpgaWorkbench.configureCursorGuides',
+  ]) {
+    assert.ok(manifest.contributes.commands.some(c => c.command === cmd), `Missing command ${cmd}`);
+  }
 });

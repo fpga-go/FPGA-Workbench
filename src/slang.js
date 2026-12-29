@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs/promises');
+const { isUtf8 } = require('node:buffer');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { pathToFileURL, fileURLToPath } = require('node:url');
@@ -185,6 +186,28 @@ async function resolveElaboratedParentConnections({ uri, text, position, query, 
   return [...new Map(results.map(result => [JSON.stringify([uriKey(result.targetUri), result.targetSelectionRange]), result])).values()];
 }
 
+function hasHighBytes(bytes) {
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] >= 0x80) return true;
+  }
+  return false;
+}
+
+function isNativeUtf8Buffer(bytes, encoding = 'auto') {
+  if (!bytes || !bytes.length) return true;
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return false;
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return false;
+  if (!hasHighBytes(bytes)) return true;
+  if (encoding === 'gb18030') return false;
+  if (typeof isUtf8 === 'function') return Boolean(isUtf8(bytes));
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function decodeSource(bytes, encoding = 'auto') {
   if (bytes[0] === 0xff && bytes[1] === 0xfe) return { text: new TextDecoder('utf-16le').decode(bytes), encoding: 'utf-16le' };
   if (bytes[0] === 0xfe && bytes[1] === 0xff) return { text: new TextDecoder('utf-16be').decode(bytes), encoding: 'utf-16be' };
@@ -214,31 +237,108 @@ function semanticFilelist(project) {
 }
 
 class SlangBackend {
-  constructor() {
+  constructor(options = {}) {
     this.running = false;
     this.status = 'idle';
     this.diagnostics = new Map();
+    this.diagnosticSignatures = new Map();
     this.onDiagnostics = undefined;
     this.documents = new Map();
+    this.externalDocuments = new Map();
     this.pendingDocs = new Map();
     this.syncTimer = undefined;
+    this.diagTimer = undefined;
+    this.liveDiagTimer = undefined;
+    this.syncDelayMs = options.syncDelayMs ?? 250;
+    this.diagDebounceMs = options.diagDebounceMs ?? 160;
+    this.liveFlushDelayMs = options.liveFlushDelayMs ?? 350;
+    this.liveDiagnosticsEnabled = Boolean(options.liveDiagnosticsEnabled);
     this.subscriptions = [];
     this.queue = Promise.resolve();
+    this.enqueue = promise => {
+      this.queue = this.queue.then(() => promise()).catch(error => this.log(error.message));
+    };
     this.scopeCache = new Map();
   }
 
   log(message) { this.output?.appendLine(`[slang] ${message}`); }
 
-  async start({ context, project, output, onChange, onDiagnostics, texts }) {
+  setLiveDiagnostics(enabled) {
+    this.liveDiagnosticsEnabled = Boolean(enabled);
+    if (!this.liveDiagnosticsEnabled) {
+      clearTimeout(this.liveDiagTimer);
+      this.liveDiagTimer = undefined;
+    }
+  }
+
+  handlePublishDiagnostics(params) {
+    const uri = params?.uri;
+    if (!uri) return;
+    const list = Array.isArray(params.diagnostics) ? params.diagnostics : [];
+    const signature = JSON.stringify(list);
+    if (this.diagnostics.has(uri) && this.diagnosticSignatures.get(uri) === signature) {
+      return;
+    }
+    this.diagnostics.set(uri, list);
+    this.diagnosticSignatures.set(uri, signature);
+    this.scheduleDiagnosticsNotify();
+  }
+
+  scheduleDiagnosticsNotify() {
+    clearTimeout(this.diagTimer);
+    this.diagTimer = setTimeout(() => {
+      this.diagTimer = undefined;
+      this.onDiagnostics?.();
+    }, this.diagDebounceMs);
+  }
+
+  flushDiagnosticsNotify() {
+    if (!this.diagTimer) return;
+    clearTimeout(this.diagTimer);
+    this.diagTimer = undefined;
+    this.onDiagnostics?.();
+  }
+
+  scheduleLiveDesignFlush(delayMs = this.liveFlushDelayMs) {
+    if (!this.running) return;
+    clearTimeout(this.liveDiagTimer);
+    this.liveDiagTimer = setTimeout(() => {
+      this.liveDiagTimer = undefined;
+      if (!this.running) return;
+      this.enqueue(() => this.flushDesign());
+    }, delayMs);
+  }
+
+  retriggerExternalDiagnostics() {
+    if (!this.running || !this.externalDocuments.size) return;
+    for (const [uri, doc] of this.externalDocuments) {
+      const tracked = this.documents.get(uri);
+      if (!tracked) continue;
+      const text = typeof doc?.getText === 'function' ? doc.getText() : tracked.text;
+      const version = tracked.version + 1;
+      this.documents.set(uri, { text, version });
+      this.client?.notify('textDocument/didChange', {
+        textDocument: { uri, version },
+        contentChanges: [{ text }],
+      });
+    }
+  }
+
+  async start({ context, project, output, onChange, onDiagnostics, texts, nonUtf8Files, liveDiagnostics, vscode: injectedVscode }) {
     await this.stop();
     this.status = 'starting';
-    const vscode = this.vscode = require('vscode');
+    const vscode = this.vscode = injectedVscode || require('vscode');
     this.output = output;
     this.project = project;
     this.onChange = onChange;
     this.onDiagnostics = onDiagnostics;
     this.sourceSet = new Set((project.sourceFiles || []).map(canonical));
     const settings = vscode.workspace.getConfiguration('fpgaWorkbench');
+    if (liveDiagnostics !== undefined) {
+      this.liveDiagnosticsEnabled = Boolean(liveDiagnostics);
+    } else {
+      this.liveDiagnosticsEnabled = settings.get('diagnostics.slang', 'off') !== 'off';
+    }
     if (settings.get('backend', 'auto') === 'builtin') { this.status = 'disabled'; return false; }
     if (!(project.sourceFiles || []).some(file => /\.(sv|v)$/i.test(file))) {
       this.status = project.sourceFiles?.some(file => /\.vhdl?$/i.test(file)) ? '结构索引 (VHDL)' : '结构索引';
@@ -250,16 +350,17 @@ class SlangBackend {
     try {
       if (configured && !path.isAbsolute(configured)) throw new Error('slangPath 必须是绝对路径。');
       await fs.access(executable);
+      const anchorPath = project.path || project.root || project.sourceFiles?.[0] || 'standalone';
       const cacheKey = project.projectType === 'nonproject' && project.root
-        ? `${canonical(project.path)}|${canonical(project.root)}`
-        : canonical(project.path);
+        ? `${canonical(anchorPath)}|${canonical(project.root)}`
+        : canonical(anchorPath);
       const hash = crypto.createHash('sha1').update(cacheKey).digest('hex');
       const root = this.cacheRoot = path.join(context.globalStorageUri.fsPath, hash);
       await fs.mkdir(path.join(root, '.slang', 'local'), { recursive: true });
       const build = path.join(root, 'project.f');
       await fs.writeFile(build, semanticFilelist(project), 'utf8');
       // An explicit empty index avoids scanning unrelated backup trees. Build sources
-      // supply full design semantics; opened documents are synchronized below.
+      // supply full design semantics; opened or non-UTF-8 documents are synchronized below.
       const config = { build, index: [{ dirs: [] }], flags: '', indexingThreads: 2 };
       await fs.writeFile(path.join(root, '.slang', 'server.json'), JSON.stringify(config, null, 2), 'utf8');
       await fs.writeFile(path.join(root, '.slang', 'local', 'server.json'), JSON.stringify({ build, flags: '' }), 'utf8');
@@ -268,8 +369,7 @@ class SlangBackend {
           if (method === 'window/showMessage') this.log(params.message);
           if (method === 'slang/activeInstanceChanged') this.onChange?.();
           if (method === 'textDocument/publishDiagnostics') {
-            this.diagnostics.set(params.uri, params.diagnostics || []);
-            this.onDiagnostics?.();
+            this.handlePublishDiagnostics(params);
           }
         },
         onRequest: async (method, params) => {
@@ -302,54 +402,162 @@ class SlangBackend {
       this.commands = new Set(initialized.capabilities?.executeCommandProvider?.commands || []);
       client.notify('initialized', {});
       this.running = true;
+
       const openByKey = new Map();
-      for (const doc of vscode.workspace.textDocuments) {
-        if (doc.uri.scheme === 'file') openByKey.set(canonical(doc.uri.fsPath), doc);
+      for (const doc of vscode.workspace.textDocuments || []) {
+        if (doc?.uri?.scheme === 'file') openByKey.set(canonical(doc.uri.fsPath), doc);
       }
-      // didOpen provides decoded text for legacy GBK files without rewriting them.
-      // Reuse texts already decoded by Workbench.load() to avoid duplicate disk I/O.
-      for (const file of project.sourceFiles) {
-        if (!hdl(file)) continue;
-        const fileKey = canonical(file);
-        const open = openByKey.get(fileKey);
-        if (open) this.syncDocument(open);
-        else if (texts?.has(fileKey)) {
-          this.syncText(vscode.Uri.file(file).toString(), texts.get(fileKey));
-        } else {
-          const decoded = decodeSource(await fs.readFile(file), this.encoding);
-          this.syncText(vscode.Uri.file(file).toString(), decoded.text);
-          if (decoded.encoding !== 'utf-8') this.log(`已按 ${decoded.encoding} 解码：${file}`);
+
+      // Only send didOpen at startup for:
+      // (a) files currently open in VS Code editors, and
+      // (b) closed files whose on-disk encoding is non-UTF-8 (e.g. GB18030 / UTF-16).
+      // Pure ASCII/UTF-8 closed files are compiled directly from project.f in C++.
+      const hasExplicitNonUtf8Set = nonUtf8Files instanceof Set || Array.isArray(nonUtf8Files);
+      const nonUtf8KeySet = hasExplicitNonUtf8Set
+        ? new Set([...nonUtf8Files].filter(Boolean).map(canonical))
+        : null;
+
+      const hdlSourceFiles = (project.sourceFiles || []).filter(hdl);
+      if (hasExplicitNonUtf8Set) {
+        for (const file of hdlSourceFiles) {
+          const fileKey = canonical(file);
+          const open = openByKey.get(fileKey);
+          if (open) {
+            this.syncDocument(open, { markDesignDirty: true });
+          } else if (nonUtf8KeySet.has(fileKey)) {
+            if (texts?.has(fileKey)) {
+              this.syncText(vscode.Uri.file(file).toString(), texts.get(fileKey), { markDesignDirty: true });
+            } else {
+              const decoded = decodeSource(await fs.readFile(file), this.encoding);
+              this.syncText(vscode.Uri.file(file).toString(), decoded.text, { markDesignDirty: true });
+              if (decoded.encoding !== 'utf-8') this.log(`已按 ${decoded.encoding} 解码：${file}`);
+            }
+          }
+        }
+      } else {
+        const closedCandidates = [];
+        for (const file of hdlSourceFiles) {
+          const fileKey = canonical(file);
+          if (!openByKey.has(fileKey)) closedCandidates.push({ file, fileKey });
+        }
+        const nonUtf8Decoded = new Map();
+        for (let i = 0; i < closedCandidates.length; i += 32) {
+          const chunk = closedCandidates.slice(i, i + 32);
+          const inspected = await Promise.all(chunk.map(async ({ file, fileKey }) => {
+            const bytes = await fs.readFile(file);
+            if (isNativeUtf8Buffer(bytes, this.encoding)) return null;
+            const decoded = decodeSource(bytes, this.encoding);
+            return {
+              file,
+              fileKey,
+              text: texts?.has(fileKey) ? texts.get(fileKey) : decoded.text,
+              encoding: decoded.encoding,
+            };
+          }));
+          for (const item of inspected) {
+            if (item) nonUtf8Decoded.set(item.fileKey, item);
+          }
+        }
+        for (const file of hdlSourceFiles) {
+          const fileKey = canonical(file);
+          const open = openByKey.get(fileKey);
+          if (open) {
+            this.syncDocument(open, { markDesignDirty: true });
+          } else if (nonUtf8Decoded.has(fileKey)) {
+            const item = nonUtf8Decoded.get(fileKey);
+            this.syncText(vscode.Uri.file(file).toString(), item.text, { markDesignDirty: true });
+            if (item.encoding !== 'utf-8') this.log(`已按 ${item.encoding} 解码：${file}`);
+          }
         }
       }
-      const last = [...this.documents.entries()].at(-1);
-      if (last) client.notify('textDocument/didSave', { textDocument: { uri: last[0] }, text: last[1].text });
-      // A request after all notifications ensures parsing has completed before UI reads hierarchy.
+
+      if (this.documents.size > 0) {
+        const last = [...this.documents.entries()].at(-1);
+        if (last) {
+          client.notify('textDocument/didSave', { textDocument: { uri: last[0] }, text: last[1].text });
+          this.designDirty = undefined;
+        }
+      }
+      // A request after startup notifications ensures parsing has completed before UI reads hierarchy.
       if (this.commands.has('slang.getScope')) await this.execute('slang.getScope', [''], 60000);
-      const event = promise => { this.queue = this.queue.then(() => promise()).catch(error => this.log(error.message)); };
+
+      // Sync any open external HDL documents when live diagnostics are active.
+      if (this.liveDiagnosticsEnabled) {
+        for (const doc of openByKey.values()) {
+          if (!this.belongs(doc) && hdl(doc.uri.fsPath)) {
+            this.syncExternalDocument(doc);
+          }
+        }
+      }
+
+      const event = this.enqueue;
       this.subscriptions.push(vscode.workspace.onDidOpenTextDocument(document => {
-        if (this.belongs(document)) event(() => this.syncDocument(document));
+        if (this.belongs(document)) {
+          event(() => this.syncDocument(document, { markDesignDirty: Boolean(document.isDirty) }));
+        } else if (this.liveDiagnosticsEnabled && document?.uri?.scheme === 'file' && hdl(document.uri.fsPath)) {
+          event(() => this.syncExternalDocument(document));
+        }
       }));
       this.subscriptions.push(vscode.workspace.onDidChangeTextDocument(change => {
-        if (this.belongs(change.document)) this.scheduleSync(change.document, event);
+        const doc = change?.document;
+        if (!doc?.uri) return;
+        if (this.belongs(doc) || this.externalDocuments.has(doc.uri.toString()) ||
+            (this.liveDiagnosticsEnabled && doc.uri.scheme === 'file' && hdl(doc.uri.fsPath))) {
+          this.scheduleSync(doc, event);
+        }
       }));
       this.subscriptions.push(vscode.workspace.onDidSaveTextDocument(document => {
-        if (this.belongs(document)) event(() => {
-          this.flushPendingDocs();
-          this.syncDocument(document);
-          this.client.notify('textDocument/didSave', { textDocument: { uri: document.uri.toString() }, text: document.getText() });
-          this.onChange?.();
-        });
+        if (this.belongs(document)) {
+          event(() => {
+            this.flushPendingDocs();
+            this.syncDocument(document, { markDesignDirty: false });
+            const uri = document.uri.toString();
+            if (this.designDirty === uri) this.designDirty = undefined;
+            this.client.notify('textDocument/didSave', { textDocument: { uri }, text: document.getText() });
+            this.retriggerExternalDiagnostics();
+            this.onChange?.();
+          });
+        } else if (document?.uri && this.externalDocuments.has(document.uri.toString())) {
+          event(() => {
+            this.flushPendingDocs();
+            this.syncExternalDocument(document);
+          });
+        }
       }));
       this.subscriptions.push(vscode.workspace.onDidCloseTextDocument(document => {
-        if (this.belongs(document)) event(async () => {
-          this.pendingDocs.delete(document.uri.toString());
-          // Closing a dirty editor can discard its unsaved text. Keep the server's
-          // decoded document open, but restore the actual disk contents.
-          const decoded = decodeSource(await fs.readFile(document.uri.fsPath), this.encoding);
-          this.syncText(document.uri.toString(), decoded.text);
-          this.client.notify('textDocument/didSave', { textDocument: { uri: document.uri.toString() }, text: decoded.text });
-          this.onChange?.();
-        });
+        if (this.belongs(document)) {
+          event(async () => {
+            const uri = document.uri.toString();
+            this.pendingDocs.delete(uri);
+            const previous = this.documents.get(uri);
+            const bytes = await fs.readFile(document.uri.fsPath);
+            const decoded = decodeSource(bytes, this.encoding);
+            if (previous && previous.text !== decoded.text) {
+              // Dirty unsaved edits were discarded on close; restore on-disk text.
+              this.syncText(uri, decoded.text, { markDesignDirty: false });
+              if (this.designDirty === uri) this.designDirty = undefined;
+              this.client.notify('textDocument/didSave', { textDocument: { uri }, text: decoded.text });
+              this.retriggerExternalDiagnostics();
+              this.onChange?.();
+            } else if (previous && isNativeUtf8Buffer(bytes, this.encoding)) {
+              this.client.notify('textDocument/didClose', { textDocument: { uri } });
+              this.documents.delete(uri);
+            }
+          });
+        } else if (document?.uri && this.externalDocuments.has(document.uri.toString())) {
+          event(async () => {
+            const uri = document.uri.toString();
+            this.pendingDocs.delete(uri);
+            this.externalDocuments.delete(uri);
+            if (this.documents.has(uri)) {
+              this.client?.notify('textDocument/didClose', { textDocument: { uri } });
+              this.documents.delete(uri);
+            }
+            const hadDiag = this.diagnostics.delete(uri);
+            this.diagnosticSignatures.delete(uri);
+            if (hadDiag) this.scheduleDiagnosticsNotify();
+          });
+        }
       }));
       this.log(`已启动 ${initialized.serverInfo?.name || 'slang-server'} ${initialized.serverInfo?.version?.trim() || ''}`);
       this.status = 'running';
@@ -364,34 +572,66 @@ class SlangBackend {
   }
 
   belongs(document) {
-    return document.uri.scheme === 'file' && hdl(document.uri.fsPath) && this.sourceSet?.has(canonical(document.uri.fsPath));
+    return Boolean(document?.uri?.scheme === 'file' && hdl(document.uri.fsPath) && this.sourceSet?.has(canonical(document.uri.fsPath)));
   }
 
-  syncText(uri, text) {
-    if (!this.running) return;
+  syncText(uri, text, options = {}) {
+    if (!this.running) return false;
     const previous = this.documents.get(uri);
-    if (previous?.text === text) return;
+    if (previous?.text === text) return false;
     const version = (previous?.version || 0) + 1;
     if (previous) this.client.notify('textDocument/didChange', { textDocument: { uri, version }, contentChanges: [{ text }] });
     else this.client.notify('textDocument/didOpen', { textDocument: { uri, version, languageId: /\.svh?$/i.test(uri) ? 'systemverilog' : 'verilog', text } });
     this.documents.set(uri, { text, version });
-    this.scopeCache.clear();
-    this.designDirty = uri;
+    const markDesignDirty = options.markDesignDirty ?? true;
+    if (markDesignDirty) {
+      this.scopeCache.clear();
+      this.designDirty = uri;
+    }
+    return true;
   }
 
-  syncDocument(document) {
-    if (!this.belongs(document)) return;
-    this.pendingDocs.delete(document.uri.toString());
-    this.syncText(document.uri.toString(), document.getText());
+  syncDocument(document, options = {}) {
+    if (!this.belongs(document)) return false;
+    const uri = document.uri.toString();
+    this.pendingDocs.delete(uri);
+    const alreadyOpen = this.documents.has(uri);
+    const markDesignDirty = options.markDesignDirty ?? (alreadyOpen || Boolean(document.isDirty));
+    return this.syncText(uri, document.getText(), { markDesignDirty });
   }
 
-  scheduleSync(document, event) {
-    this.pendingDocs.set(document.uri.toString(), document);
+  syncExternalDocument(document) {
+    if (!this.running || !document?.uri || document.uri.scheme !== 'file' || !hdl(document.uri.fsPath)) return false;
+    const uri = document.uri.toString();
+    this.pendingDocs.delete(uri);
+    if (this.belongs(document)) {
+      const changed = this.syncDocument(document);
+      if (changed && this.designDirty) this.scheduleLiveDesignFlush();
+      return true;
+    }
+    this.externalDocuments.set(uri, document);
+    this.syncText(uri, document.getText(), { markDesignDirty: false });
+    if (this.designDirty) this.scheduleLiveDesignFlush();
+    return true;
+  }
+
+  scheduleSync(document, event = this.enqueue) {
+    if (!document?.uri) return;
+    const uri = document.uri.toString();
+    if (!this.belongs(document) && document.uri.scheme === 'file' && hdl(document.uri.fsPath)) {
+      this.externalDocuments.set(uri, document);
+    }
+    this.pendingDocs.set(uri, document);
     clearTimeout(this.syncTimer);
     this.syncTimer = setTimeout(() => {
       this.syncTimer = undefined;
-      event(() => this.flushPendingDocs());
-    }, 250);
+      event(() => {
+        this.flushPendingDocs();
+        if (this.liveDiagnosticsEnabled && this.designDirty) {
+          this.scheduleLiveDesignFlush();
+        }
+      });
+    }, this.syncDelayMs);
   }
 
   flushPendingDocs() {
@@ -400,7 +640,15 @@ class SlangBackend {
     if (!this.pendingDocs.size) return;
     const docs = [...this.pendingDocs.values()];
     this.pendingDocs.clear();
-    for (const doc of docs) this.syncDocument(doc);
+    for (const doc of docs) {
+      const uri = doc.uri.toString();
+      if (this.belongs(doc)) {
+        this.syncText(uri, doc.getText(), { markDesignDirty: true });
+      } else if (this.externalDocuments.has(uri)) {
+        this.externalDocuments.set(uri, doc);
+        this.syncText(uri, doc.getText(), { markDesignDirty: false });
+      }
+    }
   }
 
   range(range) { return new this.vscode.Range(range.start.line, range.start.character, range.end.line, range.end.character); }
@@ -475,6 +723,8 @@ class SlangBackend {
     return this.scopeCache.get(key);
   }
   async flushDesign() {
+    clearTimeout(this.liveDiagTimer);
+    this.liveDiagTimer = undefined;
     this.flushPendingDocs();
     if (!this.designDirty) return;
     const uri = this.designDirty;
@@ -482,7 +732,10 @@ class SlangBackend {
     const document = this.documents.get(uri);
     // Slang refreshes its full in-memory compilation on this notification. No
     // source file is written; includeText retains unsaved editor contents.
-    if (document) this.client.notify('textDocument/didSave', { textDocument: { uri }, text: document.text });
+    if (document) {
+      this.client.notify('textDocument/didSave', { textDocument: { uri }, text: document.text });
+      this.retriggerExternalDiagnostics();
+    }
   }
   async hover(document, position, token) {
     if (!this.running || !this.belongs(document)) return null;
@@ -540,15 +793,32 @@ class SlangBackend {
     try {
       const open = this.vscode.workspace.textDocuments.find(document => document.uri.toString() === uri.toString());
       if (!open && type !== 3 && hdl(uri.fsPath)) {
-        const decoded = decodeSource(await fs.readFile(uri.fsPath), this.encoding);
+        const bytes = await fs.readFile(uri.fsPath);
         if (!this.running || this.client !== client) return;
-        this.syncText(uri.toString(), decoded.text);
-        this.client.notify('textDocument/didSave', { textDocument: { uri: uri.toString() }, text: decoded.text });
+        const uriStr = uri.toString();
+        const wasTracked = this.documents.has(uriStr);
+        const nativeUtf8 = isNativeUtf8Buffer(bytes, this.encoding);
+        const decoded = decodeSource(bytes, this.encoding);
+        this.syncText(uriStr, decoded.text, { markDesignDirty: false });
+        if (this.designDirty === uriStr) this.designDirty = undefined;
+        this.client.notify('textDocument/didSave', { textDocument: { uri: uriStr }, text: decoded.text });
+        if (!wasTracked && nativeUtf8) {
+          this.client.notify('textDocument/didClose', { textDocument: { uri: uriStr } });
+          this.documents.delete(uriStr);
+        }
+        this.retriggerExternalDiagnostics();
       }
       if (type === 3) {
-        this.pendingDocs.delete(uri.toString());
-        this.client.notify('textDocument/didClose', { textDocument: { uri: uri.toString() } });
-        this.documents.delete(uri.toString());
+        const uriStr = uri.toString();
+        this.pendingDocs.delete(uriStr);
+        this.externalDocuments.delete(uriStr);
+        if (this.documents.has(uriStr)) {
+          this.client.notify('textDocument/didClose', { textDocument: { uri: uriStr } });
+          this.documents.delete(uriStr);
+        }
+        const hadDiag = this.diagnostics.delete(uriStr);
+        this.diagnosticSignatures.delete(uriStr);
+        if (hadDiag) this.scheduleDiagnosticsNotify();
       }
       this.client.notify('workspace/didChangeWatchedFiles', { changes: [{ uri: uri.toString(), type }] });
       this.scopeCache.clear();
@@ -561,6 +831,10 @@ class SlangBackend {
     this.status = 'stopped';
     clearTimeout(this.syncTimer);
     this.syncTimer = undefined;
+    clearTimeout(this.diagTimer);
+    this.diagTimer = undefined;
+    clearTimeout(this.liveDiagTimer);
+    this.liveDiagTimer = undefined;
     this.pendingDocs.clear();
     for (const subscription of this.subscriptions) subscription.dispose();
     this.subscriptions = [];
@@ -570,7 +844,9 @@ class SlangBackend {
     this.client = undefined;
     if (client) await client.stop();
     this.documents.clear();
+    this.externalDocuments.clear();
     this.diagnostics.clear();
+    this.diagnosticSignatures.clear();
     this.onDiagnostics?.();
     this.scopeCache.clear();
     this.designDirty = undefined;
@@ -595,4 +871,4 @@ function extractHoverMarkdown(contents) {
   return '';
 }
 
-module.exports = { SlangBackend, decodeSource, semanticFilelist, resolveElaboratedDefinition, resolveElaboratedParentConnections, extractHoverMarkdown };
+module.exports = { SlangBackend, decodeSource, isNativeUtf8Buffer, semanticFilelist, resolveElaboratedDefinition, resolveElaboratedParentConnections, extractHoverMarkdown };

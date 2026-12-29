@@ -208,6 +208,15 @@ function harness(t) {
       return indexer.extractModuleTemplates(file, source);
     } }, './slang': { SlangBackend: Backend }, './encoding': { readSource: (...args) => h.read(...args) },
     './project-tree': require('../src/project-tree'),
+    './minimap-headers': require('../src/minimap-headers'),
+    './cursor-guides': require('../src/cursor-guides'),
+    './encoding-guard': require('../src/encoding-guard'),
+    './control-center': require('../src/control-center'),
+    './completion': require('../src/completion'),
+    './editing-tools': require('../src/editing-tools'),
+    './block-nav': require('../src/block-nav'),
+    './lint-explain': require('../src/lint-explain'),
+    './ip-filter': require('../src/ip-filter'),
     './highlighting': { HdlHighlighter: class { dispose() {} } },
     './lint-view': { LintView: class {
       update(snapshot) { h.lintSnapshot = snapshot; }
@@ -1379,7 +1388,7 @@ test('single-step adaptive project picker accepts .xpr, .lpf, .ldf and arbitrary
   h.openDialog = async options => { dialogOptions = options; return [h.vscode.Uri.file(chosenLpf)]; };
   await h.app.selectProject();
   const filterEntries = Object.entries(dialogOptions.filters);
-  assert.deepEqual(Array.from(filterEntries[0][1]), ['xpr', 'lpf', 'ldf', 'prjx', 'f']);
+  assert.deepEqual(Array.from(filterEntries[0][1]), ['xpr', 'qpf', 'qsf', 'gprj', 'cst', 'lpf', 'ldf', 'prjx', 'f']);
   assert.ok(filterEntries.some(([, exts]) => Array.from(exts).includes('*')));
   assert.equal(h.app.project.path, chosenLpf);
   assert.equal(h.app.project.projectType, 'lattice');

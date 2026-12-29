@@ -1,0 +1,164 @@
+{
+  "name": "Quartus Settings File",
+  "scopeName": "source.qsf",
+  "patterns": [
+    { "include": "#comment" },
+    {
+      "match": ";",
+      "name": "punctuation.terminator.command.qsf"
+    },
+    {
+      "match": "\\\\\\n",
+      "name": "constant.character.escape.newline.qsf"
+    },
+    { "include": "#command" }
+  ],
+  "repository": {
+    "comment": {
+      "name": "comment.line.number-sign.qsf",
+      "begin": "#",
+      "end": "(?=\\n)",
+      "patterns": [
+        {
+          "match": "\\\\\\n",
+          "name": "constant.character.escape.newline.qsf"
+        },
+        { "match": "\\\\[^\\n]" }
+      ]
+    },
+    "command": {
+      "name": "meta.command.qsf",
+      "begin": "(?=[^\\s;#\\]}])",
+      "end": "(?=[;\\]}\\n])",
+      "patterns": [
+        { "include": "#command-head" },
+        { "include": "#arguments" }
+      ]
+    },
+    "command-head": {
+      "patterns": [
+        {
+          "match": "\\G(?:set_global_assignment|set_location_assignment|set_instance_assignment|set_parameter|remove_all_global_assignments|remove_all_instance_assignments|remove_all_parameters|export_assignments|project_new|project_open|project_close|project_exists|execute_flow|execute_module|create_revision|set_current_revision)(?=[\\s;\\]}]|\\\\\\n|$)",
+          "name": "support.function.constraint.qsf"
+        },
+        {
+          "match": "\\G(?:if|elseif|else|switch|for|foreach|while|break|continue|return)(?=[\\s;\\]}]|\\\\\\n|$)",
+          "name": "keyword.control.qsf"
+        },
+        {
+          "match": "\\G(?:set|unset|list|join|file|glob|source|puts|expr|string|concat|lappend|append|info|pwd|cd)(?=[\\s;\\]}]|\\\\\\n|$)",
+          "name": "support.function.builtin.qsf"
+        }
+      ]
+    },
+    "arguments": {
+      "patterns": [
+        { "include": "#comment" },
+        { "include": "#continuation" },
+        { "include": "#braced-word" },
+        { "include": "#quoted-word" },
+        { "include": "#command-substitution" },
+        {
+          "match": "-(?:name|to|from|section_id|library|entity|tag|comment|disable|remove|target|fall|rise|[A-Za-z][\\w-]*)(?=[\\s;\\]}]|\\\\\\n|$)",
+          "name": "entity.other.attribute-name.option.qsf"
+        },
+        {
+          "match": "(?:TOP_LEVEL_ENTITY|DEVICE|FAMILY|ORIGINAL_QUARTUS_VERSION|PROJECT_CREATION_TIME_DATE|LAST_QUARTUS_VERSION|PROJECT_OUTPUT_DIRECTORY|MIN_CORE_JUNCTION_TEMP|MAX_CORE_JUNCTION_TEMP|ERROR_CHECK_FREQUENCY_DIVISOR|NOMINAL_CORE_SUPPLY_VOLTAGE|EDA_SIMULATION_TOOL|EDA_GENERATE_FUNCTIONAL_NETLIST|EDA_TIME_SCALE|EDA_OUTPUT_DATA_FORMAT|EDA_TEST_BENCH_ENABLE_STATUS|EDA_NATIVELINK_SIMULATION_TEST_BENCH|POWER_PRESET_COOLING_SOLUTION|POWER_BOARD_THERMAL_MODEL|PARTITION_NETLIST_TYPE|PARTITION_FITTER_PRESERVATION_LEVEL|PARTITION_COLOR|PARTITION_HIERARCHY|IO_STANDARD|CURRENT_STRENGTH_NEW|CURRENT_STRENGTH|SLEW_RATE|WEAK_PULL_UP_RESISTOR|INPUT_TERMINATION|OUTPUT_TERMINATION|FAST_INPUT_REGISTER|FAST_OUTPUT_REGISTER|IO_MAXIMUM_TOGGLE_RATE|VERILOG_FILE|SYSTEMVERILOG_FILE|VHDL_FILE|SOURCE_FILE|SDC_FILE|QIP_FILE|IP_FILE|QSYS_FILE|SIP_FILE|SIGNALTAP_FILE|MIF_FILE|HEX_FILE|BDF_FILE|SEARCH_PATH|USER_LIBRARIES|VERILOG_MACRO|VHDL_INPUT_VERSION|VERILOG_INPUT_VERSION|RESERVE_ALL_UNUSED_PINS|RESERVE_ALL_UNUSED_PINS_WEAK_PULLUP|STRATIX_DEVICE_IO_STANDARD|CYCLONEII_RESERVE_NCEO_AFTER_CONFIGURATION|NUM_PARALLEL_PROCESSORS|SMART_RECOMPILE|FLOW_ENABLE_POWER_ANALYZER)(?=[\\s;\\]}]|\\\\\\n|$)",
+          "name": "support.constant.property.qsf"
+        },
+        {
+          "match": "(?:PIN_[A-Z0-9_]+|IOBANK_[A-Z0-9_]+)(?=[\\s;\\]}]|\\\\\\n|$)",
+          "name": "constant.other.pin.qsf"
+        },
+        { "include": "#number" },
+        {
+          "name": "meta.word.qsf",
+          "begin": "(?=[^\\s;#\\]}])",
+          "end": "(?=[\\s;#\\]}]|\\\\\\n)",
+          "patterns": [
+            { "include": "#substitutions" },
+            { "include": "#identifier" }
+          ]
+        }
+      ]
+    },
+    "continuation": {
+      "match": "\\\\\\n",
+      "name": "constant.character.escape.newline.qsf"
+    },
+    "braced-word": {
+      "name": "meta.braced.qsf",
+      "begin": "\\{",
+      "beginCaptures": {
+        "0": { "name": "punctuation.section.braces.begin.qsf" }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": { "name": "punctuation.section.braces.end.qsf" }
+      },
+      "patterns": [
+        { "include": "#braced-word" },
+        { "include": "#continuation" },
+        { "match": "\\\\[^\\n]" },
+        { "include": "#identifier" }
+      ]
+    },
+    "quoted-word": {
+      "name": "string.quoted.double.qsf",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "include": "#substitutions" }
+      ]
+    },
+    "command-substitution": {
+      "name": "meta.interpolation.command.qsf",
+      "begin": "\\[",
+      "beginCaptures": {
+        "0": { "name": "punctuation.section.brackets.begin.qsf" }
+      },
+      "end": "\\]",
+      "endCaptures": {
+        "0": { "name": "punctuation.section.brackets.end.qsf" }
+      },
+      "patterns": [
+        { "include": "$self" }
+      ]
+    },
+    "substitutions": {
+      "patterns": [
+        { "include": "#continuation" },
+        {
+          "match": "\\\\[^\\n]",
+          "name": "constant.character.escape.qsf"
+        },
+        {
+          "name": "variable.other.braced.qsf",
+          "begin": "\\$\\{",
+          "end": "\\}"
+        },
+        {
+          "name": "variable.other.array.qsf",
+          "begin": "\\$(?:(?>\\w+|:{2,}))+\\(",
+          "end": "\\)",
+          "patterns": [
+            { "include": "#substitutions" }
+          ]
+        },
+        {
+          "match": "\\$(?:(?>\\w+|:{2,}))+",
+          "name": "variable.other.qsf"
+        },
+        { "include": "#command-substitution" }
+      ]
+    },
+    "number": {
+      "match": "[+-]?(?:0[xX][\\da-fA-F]+|0[bB][01]+|(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)(?=[\\s;\\]}]|\\\\\\n|$)",
+      "name": "constant.numeric.qsf"
+    },
+    "identifier": {
+      "match": "[[:alnum:]_:.|/-]+",
+      "name": "meta.identifier.qsf"
+    }
+  }
+}

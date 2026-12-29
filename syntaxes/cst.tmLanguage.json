@@ -1,0 +1,65 @@
+{
+  "name": "Gowin Physical Constraints",
+  "scopeName": "source.cst",
+  "patterns": [
+    {
+      "match": "(?://|#).*",
+      "name": "comment.line.cst"
+    },
+    {
+      "name": "comment.block.cst",
+      "begin": "/\\*",
+      "end": "\\*/"
+    },
+    {
+      "name": "string.quoted.double.cst",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.cst"
+        }
+      ]
+    },
+    {
+      "match": "(?i)\\b(?:IO_LOC|IO_PORT|INS_LOC|CLOCK_LOC|GROUP|NET_LOC|REL_LOC|USE_CLOCK|PROHIBIT|EXCLUSIVE|BUFG|LOCAL_CLOCK|GLOBAL_CLOCK)\\b",
+      "name": "keyword.other.constraint.cst"
+    },
+    {
+      "match": "(?i)\\b(?:IO_TYPE|PULL_MODE|DRIVE|BANK_VCCIO|SLEW_RATE|OPEN_DRAIN|HYSTERESIS|SINGLE_RESISTOR|DIFF_RESISTOR|VREF|CLAMP|PCI_CLAMP|VCCIO)\\b",
+      "name": "entity.other.attribute-name.cst"
+    },
+    {
+      "match": "(?i)\\b(?:LVCMOS(?:33|25|18|15|12)D?|LVTTL33|LVDS25E?|MLVDS25E?|BLVDS25E?|RSDS25E?|ELVDS25E?|TLVDS25E?|SSTL(?:135|15|18_I{1,2}|25_I{1,2}|33_I{1,2})D?|HSTL(?:15_I{1,2}|18_I{1,2})D?|PCI33|MIPI(?:_OBUF)?)\\b",
+      "name": "constant.language.io-standard.cst"
+    },
+    {
+      "match": "(?<==)[ \\t]*(?i:UP|DOWN|NONE|KEEPER|FAST|SLOW|ON|OFF|HIGH|LOW)\\b",
+      "name": "constant.language.attribute-value.cst"
+    },
+    {
+      "match": "(?i)(?<![\\w.])([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:e[+-]?\\d+)?)(?:[ \\t]*(MHz|kHz|GHz|ns|ps|V|mA))?(?![\\w.])",
+      "captures": {
+        "1": { "name": "constant.numeric.cst" },
+        "2": { "name": "keyword.other.unit.cst" }
+      }
+    },
+    {
+      "match": "=",
+      "name": "keyword.operator.assignment.cst"
+    },
+    {
+      "match": ",",
+      "name": "punctuation.separator.comma.cst"
+    },
+    {
+      "match": ";",
+      "name": "punctuation.terminator.statement.cst"
+    },
+    {
+      "match": "[[:alpha:]_][\\w]*",
+      "name": "meta.identifier.cst"
+    }
+  ]
+}
